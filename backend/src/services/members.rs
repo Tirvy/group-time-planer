@@ -89,13 +89,16 @@ pub async fn list_unchecked(
     rows.into_iter().map(MemberRow::into_summary).collect()
 }
 
-/// Lists every member with their stored intervals in a single query.
+/// Lists every member with their stored intervals for one planned week.
 ///
 /// Members without preferences still appear (via `LEFT JOIN`) with an empty
-/// interval list. Callers are responsible for the membership check.
+/// interval list. `MemberSummary::setup_completed_at` is the per-week setup
+/// state here, not the group-level aggregate. Callers are responsible for the
+/// membership check.
 pub async fn list_with_intervals_unchecked(
     pool: &SqlitePool,
     group: GroupId,
+    week_index: u8,
 ) -> Result<Vec<MemberWithIntervals>, MembersError> {
     let rows: Vec<MemberIntervalRow> = sqlx::query_as(
         "SELECT u.id,
@@ -105,15 +108,21 @@ pub async fn list_with_intervals_unchecked(
                 gm.role,
                 gm.color,
                 u.timezone,
-                gm.setup_completed_at,
+                mws.setup_completed_at,
                 gm.joined_at,
                 p.weekday,
                 p.start_minute,
                 p.end_minute
          FROM group_members gm
          JOIN users u ON u.id = gm.user_id
+         LEFT JOIN member_week_setup mws
+                ON mws.group_id = gm.group_id
+               AND mws.user_id = gm.user_id
+               AND mws.week_index = ?
          LEFT JOIN weekly_preferences p
-                ON p.group_id = gm.group_id AND p.user_id = gm.user_id
+                ON p.group_id = gm.group_id
+               AND p.user_id = gm.user_id
+               AND p.week_index = ?
          WHERE gm.group_id = ?
          ORDER BY CASE gm.role WHEN 'owner' THEN 0 ELSE 1 END,
                   gm.joined_at ASC,
@@ -121,6 +130,8 @@ pub async fn list_with_intervals_unchecked(
                   p.weekday ASC,
                   p.start_minute ASC",
     )
+    .bind(i64::from(week_index))
+    .bind(i64::from(week_index))
     .bind(group.get())
     .fetch_all(pool)
     .await?;

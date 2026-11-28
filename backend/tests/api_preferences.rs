@@ -1,5 +1,7 @@
 mod common;
 
+use std::sync::Arc;
+
 use axum::{
     Router,
     body::Body,
@@ -8,9 +10,13 @@ use axum::{
         header::{AUTHORIZATION, CONTENT_TYPE},
     },
 };
+use chrono::{DateTime, NaiveDate, Utc};
 use common::*;
 use http_body_util::BodyExt;
-use raid_scheduler_backend::domain::{MEMBER_COLORS, UserId};
+use raid_scheduler_backend::{
+    domain::{MEMBER_COLORS, UserId},
+    services::clock::FixedClock,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -70,7 +76,7 @@ async fn set_timezone(app: &Router, init_data: &str, timezone: &str) {
 }
 
 #[tokio::test]
-async fn groups_and_preferences_round_trip_with_empty_save_completion() {
+async fn groups_and_preferences_round_trip_per_planned_week() {
     let (app, db) = test_api().await;
     let telegram_id = 41_001;
     let init_data = sign_init_data(TEST_BOT_TOKEN, telegram_id, now_secs(), "Владелец");
@@ -86,7 +92,7 @@ async fn groups_and_preferences_round_trip_with_empty_save_completion() {
     assert_eq!(status, StatusCode::OK);
 
     let owner = internal_user_id(&db.pool, telegram_id).await;
-    let group = seed_group(&db.pool, owner, "Календарь").await;
+    let group = seed_group_with_weeks(&db.pool, owner, "Календарь", 2).await;
     set_timezone(&app, &init_data, "Asia/Tbilisi").await;
     let path = format!("/api/groups/{}/preferences", group.id.get());
 
@@ -103,6 +109,7 @@ async fn groups_and_preferences_round_trip_with_empty_save_completion() {
     assert_eq!(body["groups"][0]["id"], group.id.get().to_string());
     assert_eq!(body["groups"][0]["role"], "owner");
     assert_eq!(body["groups"][0]["color"], MEMBER_COLORS[0]);
+    assert_eq!(body["groups"][0]["planning_weeks"], 2);
     assert_eq!(body["groups"][0]["setup_completed"], false);
 
     let (status, body) = call(
@@ -115,8 +122,13 @@ async fn groups_and_preferences_round_trip_with_empty_save_completion() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["timezone"], "Asia/Tbilisi");
-    assert_eq!(body["setup_completed"], false);
-    assert_eq!(body["intervals"].as_array().unwrap().len(), 0);
+    assert_eq!(body["planning_weeks"], 2);
+    let weeks = body["weeks"].as_array().unwrap();
+    assert_eq!(weeks.len(), 2);
+    assert_eq!(weeks[0]["week_index"], 0);
+    assert_eq!(weeks[0]["setup_completed"], false);
+    assert_eq!(weeks[1]["week_index"], 1);
+    assert_eq!(weeks[1]["setup_completed"], false);
 
     let (status, body) = call(
         &app,
@@ -124,45 +136,39 @@ async fn groups_and_preferences_round_trip_with_empty_save_completion() {
         &path,
         Some(auth_header(&init_data)),
         Some(json!({
-            "intervals": [
-                { "weekday": 3, "start_minute": 660, "end_minute": 720 },
-                { "weekday": 1, "start_minute": 600, "end_minute": 660 }
-            ]
+            "weeks": [{
+                "week_index": 0,
+                "intervals": [
+                    { "weekday": 3, "start_minute": 660, "end_minute": 720 },
+                    { "weekday": 1, "start_minute": 600, "end_minute": 660 }
+                ]
+            }]
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["setup_completed"], true);
-    assert_eq!(body["intervals"][0]["weekday"], 1);
-    assert_eq!(body["intervals"][1]["weekday"], 3);
-
-    let (status, body) = call(
-        &app,
-        Method::GET,
-        &path,
-        Some(auth_header(&init_data)),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["setup_completed"], true);
-    assert_eq!(body["intervals"].as_array().unwrap().len(), 2);
+    assert_eq!(body["weeks"][0]["setup_completed"], true);
+    assert_eq!(body["weeks"][0]["intervals"][0]["weekday"], 1);
+    assert_eq!(body["weeks"][0]["intervals"][1]["weekday"], 3);
+    assert_eq!(
+        body["weeks"][1]["setup_completed"], false,
+        "week two remains pending"
+    );
 
     let (status, body) = call(
         &app,
         Method::PUT,
         &path,
         Some(auth_header(&init_data)),
-        Some(json!({ "intervals": [] })),
+        Some(json!({ "weeks": [{ "week_index": 1, "intervals": [] }] })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["setup_completed"], true, "empty save stays completed");
-    assert_eq!(body["intervals"].as_array().unwrap().len(), 0);
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        count(&db.pool, "SELECT COUNT(*) FROM weekly_preferences").await,
-        0
+        body["weeks"][1]["setup_completed"], true,
+        "empty save completes the week"
     );
+    assert_eq!(body["weeks"][0]["intervals"].as_array().unwrap().len(), 2);
 
     let (_, body) = call(
         &app,
@@ -172,7 +178,99 @@ async fn groups_and_preferences_round_trip_with_empty_save_completion() {
         None,
     )
     .await;
-    assert_eq!(body["groups"][0]["setup_completed"], true);
+    assert_eq!(
+        body["groups"][0]["setup_completed"], true,
+        "overall setup completes when every week is saved"
+    );
+
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        &path,
+        Some(auth_header(&init_data)),
+        Some(json!({ "weeks": [{ "week_index": 0, "intervals": [] }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["weeks"][0]["intervals"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        body["weeks"][0]["setup_completed"], true,
+        "empty save stays completed"
+    );
+    assert_eq!(
+        count(&db.pool, "SELECT COUNT(*) FROM weekly_preferences").await,
+        0
+    );
+}
+
+async fn fixed_clock_app(now: &str) -> (Router, TestDb) {
+    let test_db = test_db().await;
+    let fixed_now = DateTime::parse_from_rfc3339(now)
+        .unwrap()
+        .with_timezone(&Utc);
+    let app = test_router_with_clock(
+        &test_db.pool,
+        test_auth_settings(),
+        Arc::new(FixedClock::new(fixed_now)),
+    );
+    (app, test_db)
+}
+
+async fn preferences_response_for_clock(now: &str, telegram_id: i64) -> Value {
+    let (app, db) = fixed_clock_app(now).await;
+    let init_data = sign_init_data(TEST_BOT_TOKEN, telegram_id, now_secs(), "Участник");
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/auth/telegram",
+        None,
+        Some(json!({ "initData": init_data })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let owner = internal_user_id(&db.pool, telegram_id).await;
+    let group = seed_group_at(
+        &db.pool,
+        owner,
+        "Якорь периода",
+        4,
+        NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(),
+    )
+    .await;
+    set_timezone(&app, &init_data, "Europe/Berlin").await;
+
+    let path = format!("/api/groups/{}/preferences", group.id.get());
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &path,
+        Some(auth_header(&init_data)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn preferences_report_the_current_planned_week() {
+    let body = preferences_response_for_clock("2026-12-09T10:00:00Z", 41_301).await;
+
+    assert_eq!(body["plan_start_date"], "2026-11-16");
+    assert_eq!(body["planning_weeks"], 4);
+    assert_eq!(body["current_week_index"], 3);
+    assert_eq!(body["plan_expired"], false);
+    assert_eq!(body["weeks"][3]["start_date"], "2026-12-07");
+}
+
+#[tokio::test]
+async fn preferences_report_an_expired_plan_and_clamp_the_week() {
+    let body = preferences_response_for_clock("2026-12-15T10:00:00Z", 41_302).await;
+
+    assert_eq!(body["plan_start_date"], "2026-11-16");
+    assert_eq!(body["current_week_index"], 3);
+    assert_eq!(body["plan_expired"], true);
 }
 
 #[tokio::test]
@@ -195,15 +293,31 @@ async fn preference_validation_returns_stable_errors_and_writes_nothing() {
     let path = format!("/api/groups/{}/preferences", group.id.get());
 
     let invalid_bodies = [
-        json!({ "intervals": [
+        json!({ "weeks": [{ "week_index": 0, "intervals": [
             { "weekday": 1, "start_minute": 600, "end_minute": 660 },
             { "weekday": 1, "start_minute": 630, "end_minute": 690 }
+        ]}]}),
+        json!({ "weeks": [{ "week_index": 0, "intervals": [
+            { "weekday": 0, "start_minute": 600, "end_minute": 660 }
+        ]}]}),
+        json!({ "weeks": [{ "week_index": 0, "intervals": [
+            { "weekday": 8, "start_minute": 600, "end_minute": 660 }
+        ]}]}),
+        json!({ "weeks": [{ "week_index": 0, "intervals": [
+            { "weekday": 1, "start_minute": 615, "end_minute": 660 }
+        ]}]}),
+        json!({ "weeks": [{ "week_index": 0, "intervals": [
+            { "weekday": 1, "start_minute": 600, "end_minute": 600 }
+        ]}]}),
+        json!({ "weeks": [{ "week_index": 0, "intervals": [
+            { "weekday": 1, "start_minute": 600, "end_minute": 1441 }
+        ]}]}),
+        // The group plans one week, so index 1 is outside the plan.
+        json!({ "weeks": [{ "week_index": 1, "intervals": [] }] }),
+        json!({ "weeks": [
+            { "week_index": 0, "intervals": [] },
+            { "week_index": 0, "intervals": [] }
         ]}),
-        json!({ "intervals": [{ "weekday": 0, "start_minute": 600, "end_minute": 660 }] }),
-        json!({ "intervals": [{ "weekday": 8, "start_minute": 600, "end_minute": 660 }] }),
-        json!({ "intervals": [{ "weekday": 1, "start_minute": 615, "end_minute": 660 }] }),
-        json!({ "intervals": [{ "weekday": 1, "start_minute": 600, "end_minute": 600 }] }),
-        json!({ "intervals": [{ "weekday": 1, "start_minute": 600, "end_minute": 1441 }] }),
     ];
 
     for body in invalid_bodies {
@@ -276,7 +390,7 @@ async fn preferences_require_membership_and_a_timezone() {
         Method::PUT,
         &path,
         Some(auth_header(&outsider_init)),
-        Some(json!({ "intervals": [] })),
+        Some(json!({ "weeks": [{ "week_index": 0, "intervals": [] }] })),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -296,7 +410,7 @@ async fn preferences_require_membership_and_a_timezone() {
     let decisions = [Method::GET, Method::PUT];
     for method in decisions {
         let body = if method == Method::PUT {
-            Some(json!({ "intervals": [] }))
+            Some(json!({ "weeks": [{ "week_index": 0, "intervals": [] }] }))
         } else {
             None
         };

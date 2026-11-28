@@ -62,10 +62,70 @@ pub fn reference_week(
     now: DateTime<Utc>,
     viewer: IanaTimezone,
 ) -> Result<ReferenceWeek, TimeError> {
-    let tz = viewer.as_tz();
-    let local_date = now.with_timezone(&tz).date_naive();
+    reference_week_from(viewer, current_week_start(now, viewer))
+}
+
+/// Monday of the viewer-local week that contains `now`.
+pub fn current_week_start(now: DateTime<Utc>, viewer: IanaTimezone) -> NaiveDate {
+    let local_date = now.with_timezone(&viewer.as_tz()).date_naive();
     let days_since_monday = i64::from(local_date.weekday().num_days_from_monday());
-    let start_date = local_date - Duration::days(days_since_monday);
+    local_date - Duration::days(days_since_monday)
+}
+
+/// Monday–Sunday reference week for an absolute plan week start date.
+pub fn reference_week_from(
+    viewer: IanaTimezone,
+    start_date: NaiveDate,
+) -> Result<ReferenceWeek, TimeError> {
+    week_from_start_date(viewer, start_date)
+}
+
+/// Start date of a zero-based planned week.
+pub fn planned_week_start(
+    plan_start_date: NaiveDate,
+    week_index: u8,
+) -> Result<NaiveDate, TimeError> {
+    plan_start_date
+        .checked_add_signed(Duration::days(7 * i64::from(week_index)))
+        .ok_or(TimeError::Overflow)
+}
+
+/// Sunday after the last planned week.
+pub fn plan_end_date(
+    plan_start_date: NaiveDate,
+    planning_weeks: u8,
+) -> Result<NaiveDate, TimeError> {
+    let last_start = planned_week_start(plan_start_date, planning_weeks.saturating_sub(1))?;
+    last_start
+        .checked_add_signed(Duration::days(6))
+        .ok_or(TimeError::Overflow)
+}
+
+/// Zero-based index of the viewer's current week inside the plan.
+///
+/// Dates before the plan clamp to week 0; dates after the plan clamp to the
+/// last planned week so the Mini App still opens on a valid view.
+pub fn current_week_index(
+    plan_start_date: NaiveDate,
+    planning_weeks: u8,
+    now: DateTime<Utc>,
+    viewer: IanaTimezone,
+) -> u8 {
+    let current = current_week_start(now, viewer);
+    let diff_days = (current - plan_start_date).num_days();
+    if diff_days <= 0 || planning_weeks == 0 {
+        return 0;
+    }
+    let index = diff_days / 7;
+    let index = u8::try_from(index).unwrap_or(u8::MAX);
+    index.min(planning_weeks.saturating_sub(1))
+}
+
+fn week_from_start_date(
+    viewer: IanaTimezone,
+    start_date: NaiveDate,
+) -> Result<ReferenceWeek, TimeError> {
+    let tz = viewer.as_tz();
     let end_date = start_date + Duration::days(6);
 
     let start_local = midnight(start_date)?;
@@ -409,6 +469,68 @@ mod tests {
         assert_eq!(
             tuesday.start_date,
             NaiveDate::from_ymd_opt(2026, 11, 16).unwrap()
+        );
+    }
+
+    #[test]
+    fn planned_weeks_offset_by_seven_days() {
+        let viewer = tz("Europe/Berlin");
+        let plan_start = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let base = reference_week_from(viewer, plan_start).unwrap();
+        let second =
+            reference_week_from(viewer, planned_week_start(plan_start, 1).unwrap()).unwrap();
+        let fourth =
+            reference_week_from(viewer, planned_week_start(plan_start, 3).unwrap()).unwrap();
+
+        assert_eq!(
+            base.start_date,
+            NaiveDate::from_ymd_opt(2026, 11, 16).unwrap()
+        );
+        assert_eq!(
+            second.start_date,
+            NaiveDate::from_ymd_opt(2026, 11, 23).unwrap()
+        );
+        assert_eq!(
+            second.end_date,
+            NaiveDate::from_ymd_opt(2026, 11, 29).unwrap()
+        );
+        assert_eq!(
+            fourth.start_date,
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+        );
+        assert_eq!((second.end - second.start).num_hours(), 7 * 24);
+        assert_eq!(
+            plan_end_date(plan_start, 2).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 11, 29).unwrap()
+        );
+    }
+
+    #[test]
+    fn current_week_index_tracks_the_absolute_plan() {
+        let viewer = tz("Europe/Berlin");
+        let plan_start = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+
+        assert_eq!(
+            current_week_index(plan_start, 4, utc(2026, 11, 15, 12, 0), viewer),
+            0,
+            "before the plan clamps to the first week"
+        );
+        assert_eq!(
+            current_week_index(plan_start, 4, utc(2026, 11, 16, 10, 0), viewer),
+            0
+        );
+        assert_eq!(
+            current_week_index(plan_start, 4, utc(2026, 11, 24, 10, 0), viewer),
+            1
+        );
+        assert_eq!(
+            current_week_index(plan_start, 4, utc(2026, 12, 9, 10, 0), viewer),
+            3
+        );
+        assert_eq!(
+            current_week_index(plan_start, 4, utc(2027, 1, 1, 10, 0), viewer),
+            3,
+            "after the plan clamps to the last week"
         );
     }
 

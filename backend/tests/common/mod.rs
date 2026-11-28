@@ -12,7 +12,7 @@ use raid_scheduler_backend::{
     auth::AuthSettings,
     config::{Config, SecretString},
     db,
-    domain::{GroupId, GroupName, UserId},
+    domain::{GroupId, GroupName, PlanningWeeks, UserId},
     services::{
         clock::{Clock, SystemClock},
         groups::{self, Group},
@@ -72,10 +72,36 @@ pub async fn seed_user(pool: &SqlitePool, telegram_id: i64) -> UserId {
 }
 
 pub async fn seed_group(pool: &SqlitePool, owner: UserId, name: &str) -> Group {
+    seed_group_with_weeks(pool, owner, name, 1).await
+}
+
+pub async fn seed_group_with_weeks(
+    pool: &SqlitePool,
+    owner: UserId,
+    name: &str,
+    planning_weeks: u8,
+) -> Group {
+    seed_group_at(pool, owner, name, planning_weeks, current_monday_utc()).await
+}
+
+pub async fn seed_group_at(
+    pool: &SqlitePool,
+    owner: UserId,
+    name: &str,
+    planning_weeks: u8,
+    plan_start_date: chrono::NaiveDate,
+) -> Group {
     let name = GroupName::parse(name).expect("valid group name");
-    groups::create_with_owner(pool, &name, owner)
+    let planning_weeks = PlanningWeeks::new(planning_weeks).expect("valid planning horizon");
+    groups::create_with_owner(pool, &name, owner, planning_weeks, plan_start_date)
         .await
         .expect("create group")
+}
+
+fn current_monday_utc() -> chrono::NaiveDate {
+    use chrono::{Datelike, Duration, Utc};
+    let today = Utc::now().date_naive();
+    today - Duration::days(i64::from(today.weekday().num_days_from_monday()))
 }
 
 pub async fn insert_preference(
@@ -86,13 +112,26 @@ pub async fn insert_preference(
     start_minute: i64,
     end_minute: i64,
 ) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    insert_preference_week(pool, group, user, 0, weekday, start_minute, end_minute).await
+}
+
+pub async fn insert_preference_week(
+    pool: &SqlitePool,
+    group: GroupId,
+    user: UserId,
+    week_index: i64,
+    weekday: i64,
+    start_minute: i64,
+    end_minute: i64,
+) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
     sqlx::query(
         "INSERT INTO weekly_preferences
-             (group_id, user_id, weekday, start_minute, end_minute)
-         VALUES (?, ?, ?, ?, ?)",
+             (group_id, user_id, week_index, weekday, start_minute, end_minute)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(group.get())
     .bind(user.get())
+    .bind(week_index)
     .bind(weekday)
     .bind(start_minute)
     .bind(end_minute)

@@ -5,6 +5,7 @@ import {
   SLOTS_PER_DAY,
   formatTime,
   intervalsToSlots,
+  rangeSlots,
   sameSlots,
   slotIndex,
   slotsToIntervals,
@@ -65,6 +66,13 @@ describe('planner grid model', () => {
         interval(1, 0, 1500),
       ]),
     ).toEqual([])
+  })
+
+  it('builds preset ranges across weekdays', () => {
+    expect(rangeSlots([1], 19 * 60, 22 * 60)).toEqual([38, 39, 40, 41, 42, 43])
+    expect(rangeSlots([6, 7], 12 * 60, 18 * 60)).toHaveLength(24)
+    expect(rangeSlots([1], 22 * 60, 19 * 60)).toEqual([])
+    expect(rangeSlots([0, 8], 0, 60)).toEqual([])
   })
 
   it('compares selections regardless of order', () => {

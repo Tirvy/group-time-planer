@@ -183,6 +183,25 @@ async fn overlapping_preferences_are_rejected_but_adjacent_and_other_days_are_al
 }
 
 #[tokio::test]
+async fn identical_intervals_are_allowed_in_different_planned_weeks() {
+    let test_db = test_db().await;
+    let owner = seed_user(&test_db.pool, 7351).await;
+    let group = seed_group_with_weeks(&test_db.pool, owner, "Недели", 2).await;
+
+    insert_preference_week(&test_db.pool, group.id, owner, 0, 1, 600, 660)
+        .await
+        .expect("week one interval");
+    insert_preference_week(&test_db.pool, group.id, owner, 1, 1, 600, 660)
+        .await
+        .expect("same interval in week two is independent");
+
+    assert_eq!(
+        count(&test_db.pool, "SELECT COUNT(*) FROM weekly_preferences").await,
+        2
+    );
+}
+
+#[tokio::test]
 async fn preference_boundaries_and_grid_are_enforced() {
     let test_db = test_db().await;
     let owner = seed_user(&test_db.pool, 7401).await;

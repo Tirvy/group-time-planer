@@ -78,11 +78,25 @@ pub fn render_svg(calendar: &GroupCalendar, now: DateTime<Utc>) -> TimetableSvg 
         r#"<text x="{MARGIN}" y="42" font-family="DejaVu Sans, Segoe UI, Arial, sans-serif" font-size="26" font-weight="700" fill="{TEXT}">{}</text>"#,
         escape(&calendar.group_name)
     );
+    let week_line = if calendar.planning_weeks.get() > 1 {
+        format!(
+            "Неделя {} из {}: {} — {}",
+            calendar.week_index + 1,
+            calendar.planning_weeks.get(),
+            format_date(calendar.week.start_date),
+            format_date(calendar.week.end_date)
+        )
+    } else {
+        format!(
+            "Неделя: {} — {}",
+            format_date(calendar.week.start_date),
+            format_date(calendar.week.end_date)
+        )
+    };
     let _ = write!(
         svg,
-        r#"<text x="{MARGIN}" y="72" font-family="DejaVu Sans, Segoe UI, Arial, sans-serif" font-size="14" fill="{MUTED}">Неделя: {} — {}</text>"#,
-        format_date(calendar.week.start_date),
-        format_date(calendar.week.end_date)
+        r#"<text x="{MARGIN}" y="72" font-family="DejaVu Sans, Segoe UI, Arial, sans-serif" font-size="14" fill="{MUTED}">{}</text>"#,
+        escape(&week_line)
     );
     let _ = write!(
         svg,
@@ -364,7 +378,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        domain::{GroupId, IanaTimezone, MemberRole, SetupState, UserId},
+        domain::{GroupId, IanaTimezone, MemberRole, PlanningWeeks, SetupState, UserId},
         services::{
             calendar::CalendarMember,
             timezone::{convert_schedule, reference_week},
@@ -395,6 +409,10 @@ mod tests {
             group_id: GroupId::new(1).unwrap(),
             group_name: "Рейд & Ко".to_owned(),
             viewer_timezone: week.timezone,
+            week_index: 0,
+            planning_weeks: PlanningWeeks::new(1).unwrap(),
+            plan_start_date: week.start_date,
+            current_week_index: 0,
             week,
             members: vec![
                 CalendarMember {

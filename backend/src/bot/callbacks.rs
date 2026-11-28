@@ -16,6 +16,8 @@ pub enum CallbackAction {
     MenuCalendar,
     MenuTimetable,
     MenuHelp,
+    CreateWeeks(u8),
+    ChangePeriod { group: GroupId, weeks: u8 },
     SelectGroup(GroupId),
     JoinInvitation(InvitationToken),
     RevokeInvitation(InvitationId),
@@ -35,6 +37,26 @@ pub fn parse(data: &str) -> Option<CallbackAction> {
         MENU_HELP => Some(CallbackAction::MenuHelp),
         CANCEL => Some(CallbackAction::Cancel),
         other => {
+            if let Some(raw) = other.strip_prefix("create_weeks:") {
+                return raw
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|weeks| (1..=4).contains(weeks))
+                    .map(CallbackAction::CreateWeeks);
+            }
+            if let Some(raw) = other.strip_prefix("period:") {
+                let mut parts = raw.split(':');
+                let group = parse_group(parts.next()?)?;
+                let weeks = parts
+                    .next()?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|weeks| (1..=4).contains(weeks))?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                return Some(CallbackAction::ChangePeriod { group, weeks });
+            }
             if let Some(raw) = other.strip_prefix("group:") {
                 return parse_group(raw).map(CallbackAction::SelectGroup);
             }
@@ -63,6 +85,14 @@ pub fn parse(data: &str) -> Option<CallbackAction> {
             None
         }
     }
+}
+
+pub fn create_weeks(weeks: u8) -> String {
+    format!("create_weeks:{weeks}")
+}
+
+pub fn change_period(group: GroupId, weeks: u8) -> String {
+    format!("period:{}:{weeks}", group.get())
 }
 
 pub fn select_group(group: GroupId) -> String {
@@ -158,6 +188,34 @@ mod tests {
             parse(&revoke_invitation(invitation)),
             Some(CallbackAction::RevokeInvitation(invitation))
         );
+    }
+
+    #[test]
+    fn parses_and_builds_planning_week_choices() {
+        for weeks in 1..=4 {
+            assert_eq!(
+                parse(&create_weeks(weeks)),
+                Some(CallbackAction::CreateWeeks(weeks))
+            );
+        }
+        assert_eq!(parse("create_weeks:0"), None);
+        assert_eq!(parse("create_weeks:5"), None);
+        assert_eq!(parse("create_weeks:abc"), None);
+    }
+
+    #[test]
+    fn parses_and_builds_period_changes() {
+        let group = group(7);
+        for weeks in 1..=4 {
+            assert_eq!(
+                parse(&change_period(group, weeks)),
+                Some(CallbackAction::ChangePeriod { group, weeks })
+            );
+        }
+        assert_eq!(parse("period:7:0"), None);
+        assert_eq!(parse("period:7:5"), None);
+        assert_eq!(parse("period:0:2"), None);
+        assert_eq!(parse("period:7"), None);
     }
 
     #[test]

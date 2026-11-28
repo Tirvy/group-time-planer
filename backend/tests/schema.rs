@@ -25,20 +25,21 @@ async fn migrations_create_expected_schema_and_are_idempotent() {
             "group_members",
             "groups",
             "invitations",
+            "member_week_setup",
             "users",
             "weekly_preferences"
         ]
     );
 
     let applied = count(&test_db.pool, "SELECT COUNT(*) FROM _sqlx_migrations").await;
-    assert_eq!(applied, 1);
+    assert_eq!(applied, 3);
 
     // Running migrations again must be a no-op and must not touch data.
     seed_user(&test_db.pool, 900_001).await;
     db::migrate(&test_db.pool).await.unwrap();
 
     let applied_after = count(&test_db.pool, "SELECT COUNT(*) FROM _sqlx_migrations").await;
-    assert_eq!(applied_after, 1);
+    assert_eq!(applied_after, 3);
     assert_eq!(count(&test_db.pool, "SELECT COUNT(*) FROM users").await, 1);
 }
 

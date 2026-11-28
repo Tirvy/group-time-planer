@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::Response,
 };
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     api::{
         ApiError, AppState,
-        calendar::{GroupInfoDto, format_local, map_calendar_error, reference_week_dto},
+        calendar::{GroupInfoDto, WeekQuery, format_local, map_calendar_error, reference_week_dto},
     },
     auth::extractor::AuthenticatedUser,
     domain::{GroupId, IanaTimezone},
@@ -51,6 +51,10 @@ pub struct BestTimeMemberDto {
 pub struct BestTimeResponse {
     pub group: GroupInfoDto,
     pub viewer_timezone: String,
+    pub week_index: u8,
+    pub planning_weeks: u8,
+    pub plan_start_date: String,
+    pub current_week_index: u8,
     pub reference_week: super::calendar::ReferenceWeekDto,
     pub total_member_count: usize,
     pub configured_member_count: usize,
@@ -64,14 +68,22 @@ pub async fn get_best_time(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     Path(group_id): Path<i64>,
+    Query(query): Query<WeekQuery>,
 ) -> Result<Json<BestTimeResponse>, ApiError> {
     let group = parse_group_id(group_id)?;
     let timezone = auth.require_timezone()?;
+    let week_index = query.week.unwrap_or(0);
 
-    let calendar =
-        calendar_service::group_calendar(&state.db, auth.0.id, group, state.clock.now(), timezone)
-            .await
-            .map_err(map_calendar_error)?;
+    let calendar = calendar_service::group_calendar(
+        &state.db,
+        auth.0.id,
+        group,
+        week_index,
+        state.clock.now(),
+        timezone,
+    )
+    .await
+    .map_err(map_calendar_error)?;
 
     let members: Vec<BestTimeMemberDto> = calendar
         .members
@@ -94,6 +106,10 @@ pub async fn get_best_time(
             name: ranked.group_name,
         },
         viewer_timezone: viewer_timezone.name().to_owned(),
+        week_index: ranked.week_index,
+        planning_weeks: ranked.planning_weeks.get(),
+        plan_start_date: ranked.plan_start_date.format("%Y-%m-%d").to_string(),
+        current_week_index: ranked.current_week_index,
         reference_week: reference_week_dto(
             ranked.week.start_date,
             ranked.week.end_date,
@@ -117,14 +133,22 @@ pub async fn get_timetable_png(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     Path(group_id): Path<i64>,
+    Query(query): Query<WeekQuery>,
 ) -> Result<Response, ApiError> {
     let group = parse_group_id(group_id)?;
     let timezone = auth.require_timezone()?;
+    let week_index = query.week.unwrap_or(0);
 
-    let calendar =
-        calendar_service::group_calendar(&state.db, auth.0.id, group, state.clock.now(), timezone)
-            .await
-            .map_err(map_calendar_error)?;
+    let calendar = calendar_service::group_calendar(
+        &state.db,
+        auth.0.id,
+        group,
+        week_index,
+        state.clock.now(),
+        timezone,
+    )
+    .await
+    .map_err(map_calendar_error)?;
 
     let key = calendar_cache_key(&calendar);
     if let Some(cached) = state.png.get(&key) {

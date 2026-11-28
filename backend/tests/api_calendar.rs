@@ -15,7 +15,12 @@ use common::*;
 use http_body_util::BodyExt;
 use raid_scheduler_backend::{
     domain::{GroupId, IanaTimezone, PreferenceInterval, UserId, Weekday},
-    services::{clock::FixedClock, membership, preferences, users},
+    services::{
+        clock::FixedClock,
+        membership,
+        preferences::{self, WeekUpdate},
+        users,
+    },
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -112,7 +117,14 @@ async fn calendar_fixture() -> CalendarFixture {
 
     let owner_init = authenticate(&app, 42_001, "Владелец").await;
     let owner = internal_user_id(&test_db.pool, 42_001).await;
-    let group = seed_group(&test_db.pool, owner, "Часовые пояса").await;
+    let group = seed_group_at(
+        &test_db.pool,
+        owner,
+        "Часовые пояса",
+        2,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(),
+    )
+    .await;
     users::update_timezone(
         &test_db.pool,
         owner,
@@ -136,7 +148,10 @@ async fn calendar_fixture() -> CalendarFixture {
         &test_db.pool,
         tbilisi_member,
         group.id,
-        vec![PreferenceInterval::new(Weekday::Monday, 21 * 60, 22 * 60).unwrap()],
+        vec![WeekUpdate {
+            week_index: 0,
+            intervals: vec![PreferenceInterval::new(Weekday::Monday, 21 * 60, 22 * 60).unwrap()],
+        }],
     )
     .await
     .unwrap();
@@ -156,7 +171,10 @@ async fn calendar_fixture() -> CalendarFixture {
         &test_db.pool,
         berlin_member,
         group.id,
-        vec![PreferenceInterval::new(Weekday::Monday, 18 * 60, 19 * 60).unwrap()],
+        vec![WeekUpdate {
+            week_index: 0,
+            intervals: vec![PreferenceInterval::new(Weekday::Monday, 18 * 60, 19 * 60).unwrap()],
+        }],
     )
     .await
     .unwrap();
@@ -351,6 +369,55 @@ async fn individual_calendar_is_available_to_any_member() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "MEMBER_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn planned_week_query_selects_the_right_week() {
+    let fixture = calendar_fixture().await;
+    preferences::replace(
+        &fixture.db.pool,
+        fixture.owner,
+        fixture.group,
+        vec![WeekUpdate {
+            week_index: 1,
+            intervals: vec![PreferenceInterval::new(Weekday::Monday, 10 * 60, 11 * 60).unwrap()],
+        }],
+    )
+    .await
+    .unwrap();
+
+    let path = format!("/api/groups/{}/calendar?week=1", fixture.group.get());
+    let (status, body) = call(
+        &fixture.app,
+        Method::GET,
+        &path,
+        Some(auth_header(&fixture.owner_init)),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["week_index"], 1);
+    assert_eq!(body["planning_weeks"], 2);
+    assert_eq!(body["reference_week"]["start_date"], "2026-11-23");
+    assert_eq!(body["reference_week"]["end_date"], "2026-11-29");
+
+    let owner = find_member(&body, fixture.owner);
+    assert_eq!(owner["setup_state"], "completed");
+    assert_eq!(owner["segments"][0]["start_minute"], 10 * 60);
+    assert_eq!(owner["segments"][0]["end_minute"], 11 * 60);
+
+    let out_of_range = format!("/api/groups/{}/calendar?week=2", fixture.group.get());
+    let (status, body) = call(
+        &fixture.app,
+        Method::GET,
+        &out_of_range,
+        Some(auth_header(&fixture.owner_init)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "VALIDATION_ERROR");
 }
 
 #[tokio::test]

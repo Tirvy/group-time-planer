@@ -13,6 +13,10 @@ function bestTime(): BestTimeResponse {
   return {
     group: { id: '1', name: 'Рейд' },
     viewer_timezone: 'Europe/Berlin',
+    week_index: 0,
+    planning_weeks: 1,
+    plan_start_date: '2026-11-16',
+    current_week_index: 0,
     reference_week: {
       start_date: '2026-11-16',
       end_date: '2026-11-22',

@@ -84,15 +84,15 @@ Keep domain logic independent of Telegram handlers and HTTP handlers. Both inter
 - GroupService: create, list, membership, ownership, deletion.
 - InvitationService: issue, preview, revoke, confirm join.
 - PreferenceService: validate and replace weekly intervals; setup state.
-- TimezoneService: resolve upcoming reference week and convert recurring intervals.
+- TimezoneService: resolve the selected planned reference week and convert that week's intervals.
 - TimetableService: build a viewer-timezone view model and SVG/PNG.
 - BestTimeService: rank converted intervals.
 - NotificationService: best-effort owner/member messages.
 
 ## 7. Timezone algorithm boundary
-Preferences are recurring wall-clock intervals in the member's timezone. For the reference week, expand each member's intervals into actual instants using IANA timezone rules, then convert instants to the viewer's timezone. Use the same service for API, best-time and PNG.
+Preferences are wall-clock intervals scoped to one planned week in the member's timezone. For the selected reference week, expand each member's intervals into actual instants using IANA timezone rules, then convert instants to the viewer's timezone. Use the same service for API, best-time and PNG.
 
-Reference week is the upcoming Monday–Sunday in the viewer's timezone. Define behavior when today is Monday: the current Monday–Sunday week is the upcoming/current week, not the following week. Use a single injected clock abstraction so this is testable.
+Reference week is the selected planned Monday–Sunday in the viewer's timezone. Planned weeks are anchored to the group's absolute `plan_start_date` (a Monday); index `0` is not recomputed from the current clock. The Mini App selects the week containing today via `current_week_index`. Use a single injected clock abstraction so the default and expiry are testable.
 
 DST ambiguity/nonexistent local times must follow one documented library-based policy. Do not write a custom timezone engine. Add tests around DST transitions in representative zones. If conversion yields an ambiguous/nonexistent boundary, resolve deterministically and consistently; surface the policy in code comments and tests.
 

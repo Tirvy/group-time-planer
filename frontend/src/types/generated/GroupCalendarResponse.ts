@@ -3,4 +3,4 @@ import type { CalendarMemberDto } from "./CalendarMemberDto";
 import type { GroupInfoDto } from "./GroupInfoDto";
 import type { ReferenceWeekDto } from "./ReferenceWeekDto";
 
-export type GroupCalendarResponse = { group: GroupInfoDto, viewer_timezone: string, reference_week: ReferenceWeekDto, members: Array<CalendarMemberDto>, };
+export type GroupCalendarResponse = { group: GroupInfoDto, viewer_timezone: string, week_index: number, planning_weeks: number, plan_start_date: string, current_week_index: number, reference_week: ReferenceWeekDto, members: Array<CalendarMemberDto>, };

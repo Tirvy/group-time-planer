@@ -20,44 +20,53 @@ Rules:
 - A selected slot means the member is **available**.
 - An unselected slot means the member is **unavailable**. A blank cell is an
   explicit negative statement, so the UI may say "недоступно" for it.
-- `setup_pending` means `setup_completed_at IS NULL` (no successful save yet).
-  A pending member's availability is unknown, not "unavailable everywhere".
-- `setup_completed` means at least one save succeeded, including a save with
+- Setup is tracked per member and planned week. A week is `setup_pending` when
+  `member_week_setup` has no row for that `(group, member, week_index)`. A
+  pending week's availability is unknown, not "unavailable everywhere".
+- A week is `setup_completed` after at least one save, including a save with
   **zero** intervals. Empty means "intentionally unavailable all week".
-- Pending members are excluded from best-time counts and denominators.
-  Completed members with zero intervals count as configured and contribute no
-  available time.
+- `group_members.setup_completed_at` is the overall aggregate and is set only
+  when every planned week has been saved at least once.
+- Pending weeks are excluded from best-time counts and denominators for that
+  week. Completed weeks with zero intervals count as configured and contribute
+  no available time.
 - Best-time output ranks declared weekly availability. It is not a live
   presence check and not an automatic booking recommendation.
 
 ### 2.2 Calendar model
-- Recurring weekly calendar, Monday through Sunday.
-- 48 half-hour slots per day, 336 slots per week.
-- Preferences are local `weekday` (Monday = 1 … Sunday = 7) plus minute
-  boundaries, half-open `[start, end)`.
+- A group plans 1–4 consecutive Monday–Sunday weeks. Each planned week is an
+  independent grid; there is no implicit recurrence from one week to another.
+- 48 half-hour slots per day, 336 slots per planned week.
+- Preferences are local `week_index` (zero-based, below `planning_weeks`),
+  `weekday` (Monday = 1 … Sunday = 7) plus minute boundaries, half-open
+  `[start, end)`.
 - Boundaries are multiples of 30 minutes; `0 <= start_minute <= 1439`,
   `1 <= end_minute <= 1440`, `start_minute < end_minute`.
 - Intervals for the same group, member and weekday must not overlap. Adjacent
   intervals are allowed and the UI may merge them for display.
-- Saving replaces all intervals for the authenticated member in the active group.
+- Saving replaces the submitted planned weeks for the authenticated member in the active group; unsubmitted weeks are untouched.
 
 ### 2.3 Timezones and the reference week
 - Each user selects one IANA timezone explicitly on first calendar opening. The
   UI may suggest the device timezone but must not save it without confirmation.
-- The same timezone governs both interpretation of the user's recurring local
+- The same timezone governs both interpretation of the user's saved local
   preferences and display of schedules to that user.
 - Changing the timezone changes interpretation and display together; the user
   must be warned before changing it.
 - No calendar, ranking or PNG view may silently fall back to the server timezone.
 - Store IANA identifiers (for example `Asia/Tbilisi`), never fixed UTC offsets,
-  and never store recurring preferences as UTC timestamps.
-- The reference week is the upcoming Monday–Sunday in the **viewer's** timezone.
-  If the current local day is Monday, the week starts today (current week, not
-  next week).
-- The reference week is fixed to the current week for the MVP. A "current /
-  next week" switch is intentionally deferred (see open question 10).
-- Each member's recurring local intervals are expanded into actual instants for
-  that reference week using IANA rules, then converted to the viewer's timezone.
+  and never store preferences as UTC timestamps.
+- The reference week is the selected planned Monday–Sunday in the **viewer's**
+  timezone. It is anchored to the group's absolute `plan_start_date` Monday;
+  indices add seven calendar days and never slide with the current clock. The
+  Mini App defaults to the week containing today and clamps to the last week
+  after the plan ends.
+- The Mini App week buttons select the reference week for the editor, combined
+  timetable, member calendars and best-time ranking. The bot's `/besttime` and
+  `/timetable` use the current planned week (clamped to the last week after the
+  plan ends).
+- Each member's local intervals for the selected week are expanded into actual
+  instants using IANA rules, then converted to the viewer's timezone.
   Raw weekday/minute values must never be compared across timezones for ranking.
 - One shared backend conversion module serves the interactive API, `/besttime`
   and PNG rendering. The bot and Mini App must not implement separate rules.
@@ -65,8 +74,40 @@ Rules:
 - Use a maintained library (`chrono-tz` with `chrono`); do not build a timezone
   engine.
 
+### 2.3a Multi-week planning
+- A group plans 1–4 consecutive Monday–Sunday weeks anchored to an absolute
+  `plan_start_date` (a Monday). The creator chooses the initial horizon in the
+  bot; the owner can re-anchor and change it later with `/period`.
+- The anchor does not slide with time. Past planned weeks keep their dates and
+  stored availability.
+- The Mini App defaults to the planned week containing today in the viewer's
+  timezone. Past weeks remain selectable. If the whole period has passed, it
+  defaults to the last week and shows a period-ended notice.
+- Each planned week is independent. Preferences are stored per
+  `(group, member, week_index, weekday, minute)`. Weeks are never derived from a
+  recurring template, so editing one week cannot silently change another.
+- Copying a week is an explicit, confirmed action that overwrites all other
+  planned weeks in the current draft. It is one undo step and is not saved until
+  the member presses Save.
+- Setup is tracked per planned week. A pending week is unknown, not unavailable,
+  and is excluded from ranking for that week. Overall group setup completes only
+  when every planned week has been saved at least once.
+- Re-planning starts a new period from the current Monday. Weeks with matching
+  absolute dates keep intervals and per-week setup. New dates outside the old
+  range receive each member's latest saved pattern as intervals without a
+  setup row, so they remain drafts until saved. Overall setup is recomputed and
+  may return to pending when weeks are added.
+- The Mini App week selection drives the editor, combined timetable, individual
+  calendars and best-time ranking. The bot's `/besttime` and `/timetable` use
+  the first planned week.
+- Editor changes are drafts until Save. Undo/redo covers the whole draft; one
+  pointer gesture is one undo step. The bulk clear action is replaced by undo.
+
 ### 2.4 Groups, roles and membership
 - Maximum 20 members per group, including the owner.
+- The creator chooses a planning horizon of 1–4 weeks in the bot before the
+  group is created. The horizon applies to every member and can be changed by
+  the owner with `/period`.
 - The creator becomes owner and first member in one transaction.
 - Roles are only `owner` and `member`.
 - The owner cannot leave while still owner. They must transfer ownership to an
@@ -160,16 +201,18 @@ Rules:
 | initData freshness | Default 24 hours (`INIT_DATA_MAX_AGE_SECS`), allowed 60 seconds to 7 days; up to 60 seconds of future clock skew | 2026-11-16 |
 | API errors | Stable envelope `{ "error": { "code", "message" } }`; the frontend maps codes to centralized Russian copy | 2026-11-16 |
 | Timezone UI | Browser IANA list via `Intl.supportedValuesOf` with a static fallback; explicit save; backend revalidates with `chrono-tz` | 2026-11-16 |
-| Preferences API | Local `(weekday, start_minute, end_minute)` intervals; `PUT` replaces atomically; empty list is valid and marks setup completed; `setup_completed_at` records the first successful save | 2026-11-16 |
-| Calendar editor | Monday–Sunday 30-minute grid; tap toggles; pointer drag paints; vertical touch scrolling is preserved; keyboard activation is supported | 2026-11-16 |
+| Preferences API | Local `(week_index, weekday, start_minute, end_minute)` intervals; `PUT` replaces submitted weeks atomically; empty list is valid and completes that week; per-week setup records the first successful save | 2026-11-16 |
+| Calendar editor | Selected planned Monday–Sunday 30-minute grid; week buttons; tap toggles; pointer drag paints; undo/redo drafts; copy week; vertical touch scrolling is preserved; keyboard activation is supported | 2026-11-16 |
 | Preference notifications | Owner is notified after commit when a non-owner's normalized intervals change; delivery failures never roll back the save | 2026-11-16 |
-| Group summary | Includes viewer role, stable membership color, member count and setup state | 2026-11-16 |
-| Reference week | Upcoming Monday–Sunday in the viewer's IANA timezone; Monday today starts the current week; stored as viewer-local dates plus UTC instants | 2026-11-16 |
-| Conversion | Recurring local intervals are expanded to reference-week instants, clipped to the week, then split at viewer midnight and viewer DST transitions | 2026-11-16 |
+| Group summary | Includes viewer role, stable membership color, member count, planning horizon and overall setup state | 2026-11-16 |
+| Reference week | Selected planned Monday–Sunday in the viewer's IANA timezone; anchored to `plan_start_date`; the Mini App defaults to the week containing today | 2026-11-16 |
+| Plan anchor | `groups.plan_start_date` is an absolute Monday; planned weeks do not slide as time passes | 2026-11-28 |
+| Re-planning | Owner-only `/period`; re-anchors to the current Monday, preserves intervals/setup by matching dates, copies each member's latest saved pattern into new dates as pending drafts, and recomputes overall setup | 2026-11-28 |
+| Conversion | Local intervals for the selected planned week are expanded to instants, clipped to the week, then split at viewer midnight and viewer DST transitions | 2026-11-16 |
 | Combined read grid | 15-minute slices in the viewer timezone so offset conversions such as :15/:45 remain accurate; each slice shows member color dots and is inspectable | 2026-11-16 |
 | Clock | A single injected `Clock` abstraction supplies "now" to reference-week calculation; tests use a fixed clock | 2026-11-16 |
-| Best-time ranking | Boundary ranges from converted segments; a member counts only when their interval fully covers a range; pending excluded; completed-empty stays in the denominator; adjacent ranges with the same count and the same members merge; results sorted by count | 2026-11-16 |
-| PNG timetable | Rendered from the same converted calendar model with `resvg`; 15-minute dots, group name, reference week, timezone, generation timestamp, member legend and pending indicators | 2026-11-16 |
+| Best-time ranking | Boundary ranges from converted segments for the selected week; a member counts only when their interval fully covers a range; pending weeks excluded; completed-empty stays in the denominator; adjacent ranges with the same count and the same members merge; results sorted by count | 2026-11-16 |
+| PNG timetable | Rendered from the same converted calendar model with `resvg`; 15-minute dots, group name, selected planned week, timezone, generation timestamp, member legend and per-week pending indicators | 2026-11-16 |
 | PNG fonts | System fonts are loaded through `fontdb`; deployment hosts must provide Cyrillic-capable fonts | 2026-11-16 |
 | Deployment | Docker Compose runs the backend plus Caddy for automatic HTTPS; `./data` is bind-mounted and the process runs as UID 10001 | 2026-11-16 |
 | Bot calendar link | `PUBLIC_BASE_URL` is a validated HTTPS origin used by the `/calendar` Web App button; the Mini App preselects the `group` query parameter after membership checks | 2026-11-16 |
@@ -224,7 +267,6 @@ the related phase is marked done.
 | 7 | Deployment target: Docker Compose or systemd | 8 | Both acceptable per architecture; document the chosen one |
 | 8 | Should the bot remember the active group across restarts? | post-MVP | In-memory selection; the user is asked to choose again after a restart |
 | 9 | What should the default invitation lifetime be? | post-MVP | No expiry by default; the owner can revoke the invitation at any time |
-| 10 | Week navigation: let the user switch between the current and the next reference week | backlog | Current week only; needs design for navigation, caching and the "Monday" edge case |
 
 ## 5. Explicitly out of scope
 
@@ -255,3 +297,6 @@ PostgreSQL, Redis, message brokers, microservices, Kubernetes, Nuxt SSR, or
 | 2026-11-17 | Maintainability: `sqlx::FromRow` row structs replaced tuple queries; `GroupsView` was split into `useAsyncResource` plus a shared `AsyncState` component; error-code mapping is centralized in `api/errors.ts`; API response types are generated with `ts-rs` and checked in CI. |
 | 2026-11-17 | Mini App UI: best-time list gained a "2+ members" filter, a collapsed view and a tap-to-open member dialog; the app follows the Telegram theme; member schedules show the member's own timezone and offset; the icon/font payload dropped from 5.1 MB to under 1 MB and read-only tabs are lazy-loaded. |
 | 2026-11-18 | Removed PNG download from the Mini App (button, API client call, copy); PNG timetables remain available through the bot's `/timetable` command. |
+| 2026-11-28 | Onboarding: a «Настроить календарь» Web App action is sent after group creation and joining; invalid invitations now explain recovery and offer group/help actions; pending calendars get quick-start presets and save controls without requiring a selection. The timezone change entry point intentionally remains at the bottom of the Mini App because travel is infrequent (see `03` §4). |
+| 2026-11-28 | Multi-week planning: groups choose a 1–4 week horizon; preferences and setup are stored per planned week; Mini App adds week switcher, confirmed copy-week, and draft undo/redo replacing clear. Calendar, best-time and PNG views accept a zero-based `week` parameter. See §2.3a. |
+| 2026-11-28 | Added an absolute `plan_start_date` anchor so past weeks do not slide; the Mini App defaults to the current week and shows a period-ended notice. Added owner-only `/period` to re-anchor a 1–4 week plan, preserving availability by date and copying the latest saved pattern into new dates as unsaved drafts. |

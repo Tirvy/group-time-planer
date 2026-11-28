@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::domain::{GroupId, UserId};
+use crate::domain::{GroupId, GroupName, UserId};
 
 /// How long a user may take to send a group name after `/create`.
 pub const CREATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -26,6 +26,8 @@ pub enum CreationState {
 struct Session {
     active_group: Option<GroupId>,
     creation_started_at: Option<Instant>,
+    /// Parsed name waiting for the planning-weeks choice.
+    pending_group_name: Option<GroupName>,
 }
 
 /// In-memory per-user bot state for one process.
@@ -60,6 +62,7 @@ impl BotSessions {
         }
 
         session.creation_started_at = Some(now);
+        session.pending_group_name = None;
         BeginCreation::Started
     }
 
@@ -73,6 +76,7 @@ impl BotSessions {
             None => CreationState::NotStarted,
             Some(started) if now.saturating_duration_since(started) > CREATION_TTL => {
                 session.creation_started_at = None;
+                session.pending_group_name = None;
                 CreationState::Expired
             }
             Some(_) => CreationState::Awaiting,
@@ -82,7 +86,27 @@ impl BotSessions {
     pub fn clear_creation(&self, user: UserId) {
         if let Some(session) = self.lock().get_mut(&user) {
             session.creation_started_at = None;
+            session.pending_group_name = None;
         }
+    }
+
+    pub fn has_pending_group_name(&self, user: UserId) -> bool {
+        self.lock()
+            .get(&user)
+            .is_some_and(|session| session.pending_group_name.is_some())
+    }
+
+    /// Stores the validated name while the user picks a planning horizon.
+    pub fn set_pending_group_name(&self, user: UserId, name: GroupName) {
+        self.lock().entry(user).or_default().pending_group_name = Some(name);
+    }
+
+    /// Consumes the pending name. Used by the planning-weeks callback so a
+    /// repeated tap cannot create the same group twice.
+    pub fn take_pending_group_name(&self, user: UserId) -> Option<GroupName> {
+        self.lock()
+            .get_mut(&user)
+            .and_then(|session| session.pending_group_name.take())
     }
 
     pub fn set_active_group(&self, user: UserId, group: GroupId) {
@@ -156,6 +180,23 @@ mod tests {
             sessions.creation_state(user(1), now),
             CreationState::NotStarted
         );
+    }
+
+    #[test]
+    fn pending_group_name_is_consumed_once() {
+        let sessions = BotSessions::new();
+        let now = Instant::now();
+        let name = crate::domain::GroupName::parse("Рейд").unwrap();
+
+        sessions.begin_creation(user(1), now);
+        assert!(!sessions.has_pending_group_name(user(1)));
+        sessions.set_pending_group_name(user(1), name);
+        assert!(sessions.has_pending_group_name(user(1)));
+
+        let taken = sessions.take_pending_group_name(user(1)).unwrap();
+        assert_eq!(taken.as_str(), "Рейд");
+        assert!(!sessions.has_pending_group_name(user(1)));
+        assert!(sessions.take_pending_group_name(user(1)).is_none());
     }
 
     #[test]

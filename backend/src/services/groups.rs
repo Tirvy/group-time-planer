@@ -1,8 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use chrono::{Datelike, NaiveDate};
 use sqlx::{Connection, SqlitePool};
 
 use crate::{
     db,
-    domain::{GroupId, GroupName, MEMBER_COLORS, MemberRole, SetupState, TelegramId, UserId},
+    domain::{
+        GroupId, GroupName, MEMBER_COLORS, MemberRole, PlanningWeeks, SetupState, TelegramId,
+        UserId,
+    },
+    services::timezone,
 };
 
 /// A group with its owner relationship resolved.
@@ -11,6 +18,8 @@ pub struct Group {
     pub id: GroupId,
     pub name: GroupName,
     pub owner_user_id: UserId,
+    pub planning_weeks: PlanningWeeks,
+    pub plan_start_date: NaiveDate,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -23,6 +32,8 @@ pub struct GroupSummary {
     /// Stable color of the viewer's membership in this group.
     pub color: String,
     pub member_count: i64,
+    pub planning_weeks: PlanningWeeks,
+    pub plan_start_date: NaiveDate,
     pub setup_completed_at: Option<i64>,
 }
 
@@ -52,6 +63,10 @@ pub enum GroupError {
     InvalidTransferTarget,
     #[error("database returned an invalid group id")]
     InvalidGroupId,
+    #[error("a planning period must start on Monday")]
+    InvalidPlanStart,
+    #[error(transparent)]
+    Time(#[from] timezone::TimeError),
     #[error("stored group data is invalid: {0}")]
     CorruptData(String),
     #[error(transparent)]
@@ -66,7 +81,11 @@ pub async fn create_with_owner(
     pool: &SqlitePool,
     name: &GroupName,
     owner: UserId,
+    planning_weeks: PlanningWeeks,
+    plan_start_date: NaiveDate,
 ) -> Result<Group, GroupError> {
+    ensure_monday(plan_start_date)?;
+
     let mut connection = pool.acquire().await?;
     let mut transaction = connection.begin_with(db::BEGIN_IMMEDIATE).await?;
 
@@ -80,12 +99,15 @@ pub async fn create_with_owner(
 
     let now = super::now_millis();
     let group_id_raw: i64 = sqlx::query_scalar(
-        "INSERT INTO groups (name, owner_user_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?)
+        "INSERT INTO groups
+             (name, owner_user_id, planning_weeks, plan_start_date, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          RETURNING id",
     )
     .bind(name.as_str())
     .bind(owner.get())
+    .bind(i64::from(planning_weeks.get()))
+    .bind(format_date(plan_start_date))
     .bind(now)
     .bind(now)
     .fetch_one(&mut *transaction)
@@ -111,6 +133,8 @@ pub async fn create_with_owner(
         id,
         name: name.clone(),
         owner_user_id: owner,
+        planning_weeks,
+        plan_start_date,
         created_at: now,
         updated_at: now,
     })
@@ -126,6 +150,8 @@ struct SummaryRow {
     name: String,
     role: String,
     color: String,
+    planning_weeks: i64,
+    plan_start_date: String,
     setup_completed_at: Option<i64>,
     member_count: i64,
 }
@@ -139,6 +165,8 @@ pub async fn list_for_user(
                 g.name,
                 gm.role,
                 gm.color,
+                g.planning_weeks,
+                g.plan_start_date,
                 gm.setup_completed_at,
                 (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count
          FROM group_members gm
@@ -169,6 +197,8 @@ pub async fn get_for_user(
                 g.name,
                 gm.role,
                 gm.color,
+                g.planning_weeks,
+                g.plan_start_date,
                 gm.setup_completed_at,
                 (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count
          FROM group_members gm
@@ -192,12 +222,19 @@ fn summary_from_row(row: SummaryRow) -> Result<GroupSummary, GroupError> {
         GroupName::parse(&row.name).map_err(|error| GroupError::CorruptData(error.to_string()))?;
     let role = MemberRole::from_db(&row.role)
         .map_err(|error| GroupError::CorruptData(error.to_string()))?;
+    let planning_weeks = u8::try_from(row.planning_weeks)
+        .ok()
+        .and_then(|value| PlanningWeeks::new(value).ok())
+        .ok_or_else(|| GroupError::CorruptData("invalid planning_weeks".to_owned()))?;
+    let plan_start_date = parse_date(&row.plan_start_date)?;
     Ok(GroupSummary {
         id,
         name,
         role,
         color: row.color,
         member_count: row.member_count,
+        planning_weeks,
+        plan_start_date,
         setup_completed_at: row.setup_completed_at,
     })
 }
@@ -372,4 +409,259 @@ pub async fn owner_telegram_id(
         }
         None => Ok(None),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplannedGroup {
+    pub group_id: GroupId,
+    pub group_name: String,
+    pub planning_weeks: PlanningWeeks,
+    pub plan_start_date: NaiveDate,
+    pub previous_planning_weeks: PlanningWeeks,
+    pub previous_plan_start_date: NaiveDate,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct PlanRow {
+    name: String,
+    owner_user_id: i64,
+    planning_weeks: i64,
+    plan_start_date: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct OldSetupRow {
+    user_id: i64,
+    week_index: i64,
+    setup_completed_at: i64,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct OldIntervalRow {
+    user_id: i64,
+    week_index: i64,
+    weekday: i64,
+    start_minute: i64,
+    end_minute: i64,
+}
+
+type RawInterval = (i64, i64, i64);
+type UserIntervals = HashMap<i64, BTreeMap<u8, Vec<RawInterval>>>;
+type UserSetups = HashMap<i64, BTreeMap<u8, i64>>;
+
+/// Re-anchors the plan to a new Monday and keeps availability by date.
+///
+/// Weeks whose dates overlap keep both intervals and per-week setup. New weeks
+/// outside the old date range receive the member's latest saved pattern as an
+/// unsaved draft (intervals but no setup row), so extending a plan does not
+/// force members to start from an empty grid.
+///
+/// The member's overall `setup_completed_at` is recomputed: adding weeks can
+/// return it to pending until every new week has been saved.
+pub async fn replan(
+    pool: &SqlitePool,
+    actor: UserId,
+    group: GroupId,
+    planning_weeks: PlanningWeeks,
+    plan_start_date: NaiveDate,
+) -> Result<ReplannedGroup, GroupError> {
+    ensure_monday(plan_start_date)?;
+
+    let mut connection = pool.acquire().await?;
+    let mut transaction = connection.begin_with(db::BEGIN_IMMEDIATE).await?;
+
+    let plan: Option<PlanRow> = sqlx::query_as(
+        "SELECT name, owner_user_id, planning_weeks, plan_start_date
+         FROM groups WHERE id = ?",
+    )
+    .bind(group.get())
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let Some(plan) = plan else {
+        return Err(GroupError::GroupNotFound(group));
+    };
+    if plan.owner_user_id != actor.get() {
+        return Err(GroupError::NotOwner(actor));
+    }
+
+    let previous_planning_weeks = u8::try_from(plan.planning_weeks)
+        .ok()
+        .and_then(|value| PlanningWeeks::new(value).ok())
+        .ok_or_else(|| GroupError::CorruptData("invalid planning_weeks".to_owned()))?;
+    let previous_plan_start_date = parse_date(&plan.plan_start_date)?;
+
+    let setup_rows: Vec<OldSetupRow> = sqlx::query_as(
+        "SELECT user_id, week_index, setup_completed_at
+         FROM member_week_setup WHERE group_id = ?",
+    )
+    .bind(group.get())
+    .fetch_all(&mut *transaction)
+    .await?;
+    let interval_rows: Vec<OldIntervalRow> = sqlx::query_as(
+        "SELECT user_id, week_index, weekday, start_minute, end_minute
+         FROM weekly_preferences WHERE group_id = ?
+         ORDER BY user_id, week_index, weekday, start_minute",
+    )
+    .bind(group.get())
+    .fetch_all(&mut *transaction)
+    .await?;
+
+    let mut intervals: UserIntervals = HashMap::new();
+    let mut setups: UserSetups = HashMap::new();
+    let mut users: BTreeSet<i64> = BTreeSet::new();
+
+    for row in setup_rows {
+        let week_index = u8::try_from(row.week_index)
+            .map_err(|_| GroupError::CorruptData("invalid week_index".to_owned()))?;
+        users.insert(row.user_id);
+        setups
+            .entry(row.user_id)
+            .or_default()
+            .insert(week_index, row.setup_completed_at);
+    }
+    for row in interval_rows {
+        let week_index = u8::try_from(row.week_index)
+            .map_err(|_| GroupError::CorruptData("invalid week_index".to_owned()))?;
+        users.insert(row.user_id);
+        intervals
+            .entry(row.user_id)
+            .or_default()
+            .entry(week_index)
+            .or_default()
+            .push((row.weekday, row.start_minute, row.end_minute));
+    }
+
+    let mut old_dates: HashMap<NaiveDate, u8> = HashMap::new();
+    for index in 0..previous_planning_weeks.get() {
+        old_dates.insert(
+            timezone::planned_week_start(previous_plan_start_date, index)?,
+            index,
+        );
+    }
+
+    sqlx::query("DELETE FROM weekly_preferences WHERE group_id = ?")
+        .bind(group.get())
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM member_week_setup WHERE group_id = ?")
+        .bind(group.get())
+        .execute(&mut *transaction)
+        .await?;
+
+    let now = super::now_millis();
+
+    for user_id in users {
+        let user_intervals = intervals.remove(&user_id).unwrap_or_default();
+        let user_setups = setups.remove(&user_id).unwrap_or_default();
+        // The latest week with any saved data is the fallback pattern for new
+        // dates beyond the old plan.
+        let pattern_source = user_intervals
+            .keys()
+            .chain(user_setups.keys())
+            .max()
+            .copied();
+
+        for new_index in 0..planning_weeks.get() {
+            let new_date = timezone::planned_week_start(plan_start_date, new_index)?;
+            let exact_source = old_dates.get(&new_date).copied();
+            let source = match exact_source {
+                Some(index) => Some(index),
+                None => pattern_source,
+            };
+            let Some(source) = source else {
+                continue;
+            };
+
+            if let Some(source_intervals) = user_intervals.get(&source) {
+                for chunk in source_intervals.chunks(100) {
+                    let mut insert = sqlx::QueryBuilder::new(
+                        "INSERT INTO weekly_preferences
+                             (group_id, user_id, week_index, weekday, start_minute, end_minute) ",
+                    );
+                    insert.push_values(chunk, |mut row, (weekday, start_minute, end_minute)| {
+                        row.push_bind(group.get())
+                            .push_bind(user_id)
+                            .push_bind(i64::from(new_index))
+                            .push_bind(*weekday)
+                            .push_bind(*start_minute)
+                            .push_bind(*end_minute);
+                    });
+                    insert.build().execute(&mut *transaction).await?;
+                }
+            }
+
+            if exact_source == Some(source)
+                && let Some(completed_at) = user_setups.get(&source)
+            {
+                sqlx::query(
+                    "INSERT INTO member_week_setup
+                         (group_id, user_id, week_index, setup_completed_at)
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(group.get())
+                .bind(user_id)
+                .bind(i64::from(new_index))
+                .bind(completed_at)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+    }
+
+    sqlx::query(
+        "UPDATE group_members
+         SET setup_completed_at = CASE
+             WHEN (SELECT COUNT(*) FROM member_week_setup mws
+                   WHERE mws.group_id = group_members.group_id
+                     AND mws.user_id = group_members.user_id) >= ?
+             THEN COALESCE(setup_completed_at, ?)
+             ELSE NULL
+         END
+         WHERE group_id = ?",
+    )
+    .bind(i64::from(planning_weeks.get()))
+    .bind(now)
+    .bind(group.get())
+    .execute(&mut *transaction)
+    .await?;
+
+    sqlx::query(
+        "UPDATE groups
+         SET planning_weeks = ?, plan_start_date = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(i64::from(planning_weeks.get()))
+    .bind(format_date(plan_start_date))
+    .bind(now)
+    .bind(group.get())
+    .execute(&mut *transaction)
+    .await?;
+
+    transaction.commit().await?;
+
+    Ok(ReplannedGroup {
+        group_id: group,
+        group_name: plan.name,
+        planning_weeks,
+        plan_start_date,
+        previous_planning_weeks,
+        previous_plan_start_date,
+    })
+}
+
+fn ensure_monday(date: NaiveDate) -> Result<(), GroupError> {
+    if date.weekday() == chrono::Weekday::Mon {
+        Ok(())
+    } else {
+        Err(GroupError::InvalidPlanStart)
+    }
+}
+
+fn format_date(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
+fn parse_date(raw: &str) -> Result<NaiveDate, GroupError> {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map_err(|_| GroupError::CorruptData("invalid plan_start_date".to_owned()))
 }

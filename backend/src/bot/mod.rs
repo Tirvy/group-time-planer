@@ -30,7 +30,10 @@ use self::{
     sessions::{BeginCreation, BotSessions, CreationState},
 };
 use crate::{
-    domain::{GroupId, GroupName, IanaTimezone, InvitationId, InvitationToken, TelegramId, UserId},
+    domain::{
+        GroupId, GroupName, IanaTimezone, InvitationId, InvitationToken, PlanningWeeks, TelegramId,
+        UserId,
+    },
     services::{
         best_time, calendar as calendar_service,
         clock::Clock,
@@ -38,7 +41,7 @@ use crate::{
         invitations::{self, InvitationError, JoinOutcome, RevokeOutcome},
         members::{self, MembersError},
         membership::{self, LeaveError},
-        timetable,
+        timetable, timezone,
         users::{self, TelegramProfile, User},
     },
 };
@@ -54,6 +57,8 @@ enum Command {
     Groups,
     #[command(description = "Открыть календарь")]
     Calendar,
+    #[command(description = "Изменить период планирования")]
+    Period,
     #[command(description = "Пригласить участников")]
     Invite,
     #[command(description = "Участники группы")]
@@ -152,6 +157,7 @@ async fn register_commands(bot: &Bot) {
         BotCommand::new("create", "Создать группу"),
         BotCommand::new("groups", "Мои группы"),
         BotCommand::new("calendar", "Открыть календарь"),
+        BotCommand::new("period", "Изменить период планирования"),
         BotCommand::new("invite", "Пригласить участников"),
         BotCommand::new("members", "Участники группы"),
         BotCommand::new("besttime", "Лучшее время"),
@@ -227,7 +233,9 @@ async fn handle_command(
                 send_invitation_preview(&bot, chat, &pool, user.id, &token).await?;
             }
             StartPayload::InvalidJoin => {
-                bot.send_text(chat, texts::INVALID_INVITATION).await?;
+                bot.send_text(chat, texts::invalid_invitation())
+                    .reply_markup(keyboards::invitation_recovery())
+                    .await?;
             }
             StartPayload::None => {
                 bot.send_text(chat, texts::start(&texts::display_name(&user)))
@@ -248,6 +256,9 @@ async fn handle_command(
         }
         Command::Calendar => {
             send_calendar_link(&bot, chat, &pool, &sessions, &user, &settings).await?;
+        }
+        Command::Period => {
+            request_period_change(&bot, chat, &pool, &sessions, &user).await?;
         }
         Command::Invite => {
             send_invitation(&bot, chat, &pool, &sessions, &user).await?;
@@ -307,6 +318,14 @@ async fn handle_text(
             bot.send_text(chat, texts::CREATE_EXPIRED).await?;
         }
         CreationState::Awaiting => {
+            // The name was already accepted; the next step is a button, not text.
+            if sessions.has_pending_group_name(user.id) {
+                bot.send_text(chat, texts::CREATE_WEEKS_PROMPT)
+                    .reply_markup(keyboards::planning_weeks_picker())
+                    .await?;
+                return Ok(());
+            }
+
             let Some(raw_name) = message.text() else {
                 return Ok(());
             };
@@ -319,23 +338,10 @@ async fn handle_text(
                 }
             };
 
-            sessions.clear_creation(user.id);
-            match groups::create_with_owner(&pool, &name, user.id).await {
-                Ok(group) => {
-                    sessions.set_active_group(user.id, group.id);
-                    let invite_url = create_invite_url(&bot, &pool, user.id, group.id).await;
-                    bot.send_text(
-                        chat,
-                        texts::group_created(name.as_str(), invite_url.as_deref()),
-                    )
-                    .reply_markup(keyboards::main_menu())
-                    .await?;
-                }
-                Err(error) => {
-                    tracing::error!(error = %error, "failed to create group");
-                    bot.send_text(chat, texts::CREATE_ERROR).await?;
-                }
-            }
+            sessions.set_pending_group_name(user.id, name);
+            bot.send_text(chat, texts::CREATE_WEEKS_PROMPT)
+                .reply_markup(keyboards::planning_weeks_picker())
+                .await?;
         }
     }
 
@@ -392,11 +398,65 @@ async fn handle_callback(
                 .reply_markup(keyboards::main_menu())
                 .await?;
         }
+        CallbackAction::ChangePeriod { group, weeks } => {
+            change_period(&bot, &query, &pool, &user, group, weeks, &settings).await?;
+        }
+        CallbackAction::CreateWeeks(weeks) => {
+            // Buttons can outlive the name prompt; enforce the same TTL as text.
+            if sessions.creation_state(user.id, Instant::now()) != CreationState::Awaiting {
+                sessions.clear_creation(user.id);
+                answer_alert(&bot, &query.id, texts::CREATE_EXPIRED).await?;
+                return Ok(());
+            }
+            let Some(name) = sessions.take_pending_group_name(user.id) else {
+                answer_alert(&bot, &query.id, texts::CREATE_EXPIRED).await?;
+                return Ok(());
+            };
+            let Some(planning_weeks) = PlanningWeeks::new(weeks).ok() else {
+                answer_alert(&bot, &query.id, texts::GENERIC_ERROR).await?;
+                return Ok(());
+            };
+            answer_silent(&bot, &query.id).await?;
+            sessions.clear_creation(user.id);
+
+            let plan_timezone = user_timezone(&user)
+                .unwrap_or_else(|| IanaTimezone::parse("UTC").expect("UTC is a valid IANA zone"));
+            let plan_start_date = timezone::current_week_start(settings.clock.now(), plan_timezone);
+
+            match groups::create_with_owner(&pool, &name, user.id, planning_weeks, plan_start_date)
+                .await
+            {
+                Ok(group) => {
+                    sessions.set_active_group(user.id, group.id);
+                    let invite_url = create_invite_url(&bot, &pool, user.id, group.id).await;
+                    // The created group is the highest-intent moment: offer the
+                    // calendar as the only action, so setup is one tap away.
+                    let markup = calendar_web_app_url(&settings, group.id)
+                        .map(keyboards::calendar_cta)
+                        .unwrap_or_else(keyboards::main_menu);
+                    bot.send_text(
+                        chat,
+                        texts::group_created(
+                            name.as_str(),
+                            planning_weeks.get(),
+                            plan_start_date,
+                            invite_url.as_deref(),
+                        ),
+                    )
+                    .reply_markup(markup)
+                    .await?;
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to create group");
+                    bot.send_text(chat, texts::CREATE_ERROR).await?;
+                }
+            }
+        }
         CallbackAction::SelectGroup(group_id) => {
             select_group(&bot, chat, &pool, &sessions, &user, group_id, &query.id).await?;
         }
         CallbackAction::JoinInvitation(token) => {
-            join_invitation(&bot, chat, &pool, &sessions, &user, &token, &query.id).await?;
+            join_invitation(&bot, &query, &pool, &sessions, &user, &token, &settings).await?;
         }
         CallbackAction::RevokeInvitation(invitation) => {
             revoke_invitation(&bot, chat, message_id, &pool, &user, invitation, &query.id).await?;
@@ -430,6 +490,17 @@ async fn start_group_creation(
     user: UserId,
     sessions: &BotSessions,
 ) -> Result<(), RequestError> {
+    // A name is already accepted; repeat the horizon choice instead of asking
+    // for the name again.
+    if sessions.creation_state(user, Instant::now()) == CreationState::Awaiting
+        && sessions.has_pending_group_name(user)
+    {
+        bot.send_text(chat, texts::CREATE_WEEKS_PROMPT)
+            .reply_markup(keyboards::planning_weeks_picker())
+            .await?;
+        return Ok(());
+    }
+
     let prompt = match sessions.begin_creation(user, Instant::now()) {
         BeginCreation::Started => texts::CREATE_PROMPT,
         BeginCreation::AlreadyPending => texts::CREATE_PROMPT_AGAIN,
@@ -561,6 +632,14 @@ async fn select_group(
     Ok(())
 }
 
+/// Builds the Mini App URL for a group, or `None` when no public origin is configured.
+fn calendar_web_app_url(settings: &BotSettings, group: GroupId) -> Option<Url> {
+    let mut url = Url::parse(settings.public_base_url.as_deref()?).ok()?;
+    url.query_pairs_mut()
+        .append_pair("group", &group.get().to_string());
+    Some(url)
+}
+
 async fn send_calendar_link(
     bot: &Bot,
     chat: ChatId,
@@ -573,26 +652,121 @@ async fn send_calendar_link(
         return Ok(());
     };
 
-    let Some(base_url) = settings.public_base_url.as_deref() else {
+    let Some(url) = calendar_web_app_url(settings, group.id) else {
         bot.send_text(chat, texts::MINI_APP_UNAVAILABLE).await?;
         return Ok(());
     };
-
-    let mut url = match Url::parse(base_url) {
-        Ok(url) => url,
-        Err(_) => {
-            bot.send_text(chat, texts::MINI_APP_UNAVAILABLE).await?;
-            return Ok(());
-        }
-    };
-    url.query_pairs_mut()
-        .append_pair("group", &group.id.get().to_string());
 
     let button = InlineKeyboardButton::web_app("Открыть календарь", WebAppInfo { url });
 
     bot.send_text(chat, texts::calendar_link(group.name.as_str()))
         .reply_markup(InlineKeyboardMarkup::new(vec![vec![button]]))
         .await?;
+    Ok(())
+}
+
+async fn request_period_change(
+    bot: &Bot,
+    chat: ChatId,
+    pool: &SqlitePool,
+    sessions: &BotSessions,
+    user: &User,
+) -> Result<(), RequestError> {
+    let Some(group) = resolve_group(bot, chat, user.id, pool, sessions).await? else {
+        return Ok(());
+    };
+    if !group.is_owner() {
+        bot.send_text(chat, texts::NOT_OWNER).await?;
+        return Ok(());
+    }
+    if user_timezone(user).is_none() {
+        bot.send_text(chat, texts::TIMEZONE_REQUIRED).await?;
+        return Ok(());
+    }
+
+    bot.send_text(
+        chat,
+        texts::period_prompt(group.name.as_str(), group.planning_weeks.get()),
+    )
+    .reply_markup(keyboards::period_options(
+        group.id,
+        group.planning_weeks.get(),
+    ))
+    .await?;
+    Ok(())
+}
+
+async fn change_period(
+    bot: &Bot,
+    query: &CallbackQuery,
+    pool: &SqlitePool,
+    user: &User,
+    group: GroupId,
+    weeks: u8,
+    settings: &BotSettings,
+) -> Result<(), RequestError> {
+    let Some(chat) = query.message.as_ref().map(|message| message.chat().id) else {
+        return Ok(());
+    };
+    let Some(planning_weeks) = PlanningWeeks::new(weeks).ok() else {
+        answer_alert(bot, &query.id, texts::GENERIC_ERROR).await?;
+        return Ok(());
+    };
+
+    let summary = match groups::get_for_user(pool, user.id, group).await {
+        Ok(summary) => summary,
+        Err(GroupError::NotAMember(_) | GroupError::GroupNotFound(_)) => {
+            answer_alert(bot, &query.id, texts::GROUP_NOT_AVAILABLE).await?;
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "failed to load group for period change");
+            answer_alert(bot, &query.id, texts::GENERIC_ERROR).await?;
+            return Ok(());
+        }
+    };
+    if !summary.is_owner() {
+        answer_alert(bot, &query.id, texts::NOT_OWNER).await?;
+        return Ok(());
+    }
+    let Some(plan_timezone) = user_timezone(user) else {
+        answer_alert(bot, &query.id, texts::TIMEZONE_REQUIRED).await?;
+        return Ok(());
+    };
+
+    let plan_start_date = timezone::current_week_start(settings.clock.now(), plan_timezone);
+    match groups::replan(pool, user.id, group, planning_weeks, plan_start_date).await {
+        Ok(replanned) => {
+            answer(bot, &query.id, texts::PERIOD_UPDATED_TOAST).await?;
+            let end_date = timezone::plan_end_date(plan_start_date, planning_weeks.get())
+                .unwrap_or(plan_start_date);
+            let markup = calendar_web_app_url(settings, group)
+                .map(keyboards::calendar_cta)
+                .unwrap_or_else(keyboards::main_menu);
+            bot.send_text(
+                chat,
+                texts::period_updated(
+                    &replanned.group_name,
+                    planning_weeks.get(),
+                    plan_start_date,
+                    end_date,
+                ),
+            )
+            .reply_markup(markup)
+            .await?;
+        }
+        Err(GroupError::NotOwner(_)) => {
+            answer_alert(bot, &query.id, texts::NOT_OWNER).await?;
+        }
+        Err(GroupError::GroupNotFound(_)) => {
+            answer_alert(bot, &query.id, texts::GROUP_NOT_AVAILABLE).await?;
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "failed to change planning period");
+            answer_alert(bot, &query.id, texts::GENERIC_ERROR).await?;
+        }
+    }
+
     Ok(())
 }
 
@@ -699,7 +873,9 @@ async fn send_invitation_preview(
         Err(
             InvitationError::InvalidToken | InvitationError::Expired | InvitationError::Revoked,
         ) => {
-            bot.send_text(chat, texts::INVALID_INVITATION).await?;
+            bot.send_text(chat, texts::invalid_invitation())
+                .reply_markup(keyboards::invitation_recovery())
+                .await?;
         }
         Err(error) => {
             tracing::error!(error = %error, "failed to load invitation preview");
@@ -711,22 +887,30 @@ async fn send_invitation_preview(
 
 async fn join_invitation(
     bot: &Bot,
-    chat: ChatId,
+    query: &CallbackQuery,
     pool: &SqlitePool,
     sessions: &BotSessions,
     user: &User,
     token: &InvitationToken,
-    query_id: &CallbackQueryId,
+    settings: &BotSettings,
 ) -> Result<(), RequestError> {
+    let Some(chat) = query.message.as_ref().map(|message| message.chat().id) else {
+        return Ok(());
+    };
+
     match invitations::join(pool, token, user.id).await {
         Ok(JoinOutcome::Joined {
             group_id,
             group_name,
         }) => {
             sessions.set_active_group(user.id, group_id);
-            answer(bot, query_id, texts::JOINED_TOAST).await?;
+            answer(bot, &query.id, texts::JOINED_TOAST).await?;
+            // Joining is the other high-intent moment: go straight to setup.
+            let markup = calendar_web_app_url(settings, group_id)
+                .map(keyboards::calendar_cta)
+                .unwrap_or_else(keyboards::main_menu);
             bot.send_text(chat, texts::joined(&group_name))
-                .reply_markup(keyboards::main_menu())
+                .reply_markup(markup)
                 .await?;
             notifications::joined(bot, pool, group_id, &group_name, &texts::display_name(user))
                 .await;
@@ -736,22 +920,28 @@ async fn join_invitation(
             group_name,
         }) => {
             sessions.set_active_group(user.id, group_id);
-            answer(bot, query_id, texts::ALREADY_MEMBER_TOAST).await?;
+            answer(bot, &query.id, texts::ALREADY_MEMBER_TOAST).await?;
+            let markup = calendar_web_app_url(settings, group_id)
+                .map(keyboards::calendar_cta)
+                .unwrap_or_else(keyboards::main_menu);
             bot.send_text(chat, texts::already_member(&group_name))
-                .reply_markup(keyboards::main_menu())
+                .reply_markup(markup)
                 .await?;
         }
         Err(InvitationError::GroupFull) => {
-            answer_alert(bot, query_id, texts::GROUP_FULL_TOAST).await?;
+            answer_alert(bot, &query.id, texts::GROUP_FULL_TOAST).await?;
         }
         Err(
             InvitationError::InvalidToken | InvitationError::Expired | InvitationError::Revoked,
         ) => {
-            answer_alert(bot, query_id, texts::INVALID_INVITATION).await?;
+            answer_alert(bot, &query.id, texts::INVALID_INVITATION_ALERT).await?;
+            bot.send_text(chat, texts::invalid_invitation())
+                .reply_markup(keyboards::invitation_recovery())
+                .await?;
         }
         Err(error) => {
             tracing::error!(error = %error, "failed to join by invitation");
-            answer_silent(bot, query_id).await?;
+            answer_silent(bot, &query.id).await?;
             bot.send_text(chat, texts::GENERIC_ERROR).await?;
         }
     }
@@ -846,8 +1036,16 @@ async fn send_best_time(
     };
 
     let now = settings.clock.now();
+    let week_index = timezone::current_week_index(
+        group.plan_start_date,
+        group.planning_weeks.get(),
+        now,
+        timezone,
+    );
     let calendar =
-        match calendar_service::group_calendar(pool, user.id, group.id, now, timezone).await {
+        match calendar_service::group_calendar(pool, user.id, group.id, week_index, now, timezone)
+            .await
+        {
             Ok(calendar) => calendar,
             Err(error) => {
                 tracing::error!(error = %error, "failed to build calendar for best time");
@@ -888,8 +1086,16 @@ async fn send_timetable(
     };
 
     let now = settings.clock.now();
+    let week_index = timezone::current_week_index(
+        group.plan_start_date,
+        group.planning_weeks.get(),
+        now,
+        timezone,
+    );
     let calendar =
-        match calendar_service::group_calendar(pool, user.id, group.id, now, timezone).await {
+        match calendar_service::group_calendar(pool, user.id, group.id, week_index, now, timezone)
+            .await
+        {
             Ok(calendar) => calendar,
             Err(error) => {
                 tracing::error!(error = %error, "failed to build calendar for timetable");

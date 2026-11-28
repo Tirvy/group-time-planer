@@ -82,7 +82,7 @@ Acceptance: pending members excluded; completed-empty members handled correctly;
 Acceptance: clean deployment instructions work; restart preserves DB; secrets/data are not committed; Mini App opens in Telegram over HTTPS.
 
 ## Testing priorities
-1. Timezone conversion, upcoming Monday logic and DST boundaries.
+1. Timezone conversion, planned-week offset logic and DST boundaries.
 2. Invitation replay, expiry, revocation and simultaneous joins at capacity.
 3. Ownership transfer and owner-leave restrictions.
 4. Preference replacement, empty save, overlap and interval bounds.

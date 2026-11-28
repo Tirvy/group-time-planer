@@ -8,7 +8,10 @@ pub mod preference;
 pub mod timezone;
 pub mod weekday;
 
-pub use group::{GroupName, GroupNameError, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_CHARS};
+pub use group::{
+    DEFAULT_PLANNING_WEEKS, GroupName, GroupNameError, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_CHARS,
+    MAX_PLANNING_WEEKS, MIN_PLANNING_WEEKS, PlanningWeeks, PlanningWeeksError,
+};
 pub use ids::{GroupId, IdError, InvitationId, TelegramId, UserId};
 pub use invitation::{InvitationToken, InvitationTokenError};
 pub use member::{MEMBER_COLORS, MemberRole, MemberRoleError, SetupState};

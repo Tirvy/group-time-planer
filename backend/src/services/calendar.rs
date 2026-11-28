@@ -1,8 +1,8 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::SqlitePool;
 
 use crate::{
-    domain::{GroupId, IanaTimezone, MemberRole, SetupState, UserId},
+    domain::{GroupId, IanaTimezone, MemberRole, PlanningWeeks, SetupState, UserId},
     services::{
         groups::{self, GroupError},
         members::{self, MembersError},
@@ -29,6 +29,11 @@ pub struct GroupCalendar {
     pub group_id: GroupId,
     pub group_name: String,
     pub viewer_timezone: IanaTimezone,
+    /// Zero-based planned week index.
+    pub week_index: u8,
+    pub planning_weeks: PlanningWeeks,
+    pub plan_start_date: NaiveDate,
+    pub current_week_index: u8,
     pub week: ReferenceWeek,
     pub members: Vec<CalendarMember>,
 }
@@ -43,6 +48,8 @@ pub enum CalendarError {
     Time(#[from] TimeError),
     #[error("member {0} is not in this group")]
     MemberNotFound(UserId),
+    #[error("week {week_index} is outside the {planning_weeks}-week plan")]
+    WeekOutOfRange { week_index: u8, planning_weeks: u8 },
     #[error("stored calendar data is invalid: {0}")]
     CorruptData(String),
 }
@@ -56,12 +63,21 @@ pub async fn group_calendar(
     pool: &SqlitePool,
     viewer: UserId,
     group: GroupId,
+    week_index: u8,
     now: DateTime<Utc>,
     viewer_timezone: IanaTimezone,
 ) -> Result<GroupCalendar, CalendarError> {
     let summary = groups::get_for_user(pool, viewer, group).await?;
-    let week = timezone::reference_week(now, viewer_timezone)?;
-    let entries = members::list_with_intervals_unchecked(pool, group).await?;
+    ensure_week_index(summary.planning_weeks, week_index)?;
+    let week_start = timezone::planned_week_start(summary.plan_start_date, week_index)?;
+    let week = timezone::reference_week_from(viewer_timezone, week_start)?;
+    let current_week_index = timezone::current_week_index(
+        summary.plan_start_date,
+        summary.planning_weeks.get(),
+        now,
+        viewer_timezone,
+    );
+    let entries = members::list_with_intervals_unchecked(pool, group, week_index).await?;
 
     let mut calendar_members = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -72,6 +88,10 @@ pub async fn group_calendar(
         group_id: group,
         group_name: summary.name.as_str().to_owned(),
         viewer_timezone,
+        week_index,
+        planning_weeks: summary.planning_weeks,
+        plan_start_date: summary.plan_start_date,
+        current_week_index,
         week,
         members: calendar_members,
     })
@@ -83,12 +103,21 @@ pub async fn member_calendar(
     viewer: UserId,
     group: GroupId,
     target: UserId,
+    week_index: u8,
     now: DateTime<Utc>,
     viewer_timezone: IanaTimezone,
 ) -> Result<GroupCalendar, CalendarError> {
     let summary = groups::get_for_user(pool, viewer, group).await?;
-    let week = timezone::reference_week(now, viewer_timezone)?;
-    let entries = members::list_with_intervals_unchecked(pool, group).await?;
+    ensure_week_index(summary.planning_weeks, week_index)?;
+    let week_start = timezone::planned_week_start(summary.plan_start_date, week_index)?;
+    let week = timezone::reference_week_from(viewer_timezone, week_start)?;
+    let current_week_index = timezone::current_week_index(
+        summary.plan_start_date,
+        summary.planning_weeks.get(),
+        now,
+        viewer_timezone,
+    );
+    let entries = members::list_with_intervals_unchecked(pool, group, week_index).await?;
 
     let entry = entries
         .into_iter()
@@ -101,9 +130,24 @@ pub async fn member_calendar(
         group_id: group,
         group_name: summary.name.as_str().to_owned(),
         viewer_timezone,
+        week_index,
+        planning_weeks: summary.planning_weeks,
+        plan_start_date: summary.plan_start_date,
+        current_week_index,
         week,
         members: vec![member],
     })
+}
+
+fn ensure_week_index(planning_weeks: PlanningWeeks, week_index: u8) -> Result<(), CalendarError> {
+    if planning_weeks.contains(week_index) {
+        Ok(())
+    } else {
+        Err(CalendarError::WeekOutOfRange {
+            week_index,
+            planning_weeks: planning_weeks.get(),
+        })
+    }
 }
 
 fn build_member(

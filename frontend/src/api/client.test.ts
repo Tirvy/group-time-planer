@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, authenticate, fetchBestTime } from './client'
+import {
+  ApiError,
+  authenticate,
+  fetchBestTime,
+  savePreferences,
+} from './client'
 
 const fetchMock = vi.fn()
 
@@ -50,6 +55,41 @@ describe('api client', () => {
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/groups/7/best-time')
     expect(requestHeaders().Authorization).toBe('tma signed-init-data')
+  })
+
+  it('passes the selected planned week to calendar reads', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({}))
+
+    await fetchBestTime('init', '7', 2)
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/groups/7/best-time?week=2',
+    )
+  })
+
+  it('saves multiple planned weeks in one request', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ weeks: [] }))
+
+    await savePreferences('init', '7', [
+      { week_index: 0, intervals: [] },
+      {
+        week_index: 1,
+        intervals: [{ weekday: 1, start_minute: 600, end_minute: 660 }],
+      },
+    ])
+
+    expect(requestInit().method).toBe('PUT')
+    expect(requestInit().body).toBe(
+      JSON.stringify({
+        weeks: [
+          { week_index: 0, intervals: [] },
+          {
+            week_index: 1,
+            intervals: [{ weekday: 1, start_minute: 600, end_minute: 660 }],
+          },
+        ],
+      }),
+    )
   })
 
   it('maps error envelopes to a stable ApiError', async () => {

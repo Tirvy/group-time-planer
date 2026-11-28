@@ -23,6 +23,33 @@ export function slotIndex(dayIndex: number, slot: number): number {
   return dayIndex * SLOTS_PER_DAY + slot
 }
 
+/**
+ * Builds the slot indices covered by a minute range on one or more weekdays.
+ * Weekdays are 1-based (Monday = 1 … Sunday = 7), matching the stored model.
+ */
+export function rangeSlots(
+  weekdays: readonly number[],
+  startMinute: number,
+  endMinute: number,
+): number[] {
+  if (startMinute >= endMinute) return []
+
+  const firstSlot = Math.floor(startMinute / SLOT_MINUTES)
+  const lastSlot = Math.ceil(endMinute / SLOT_MINUTES)
+  const slots = new Set<number>()
+
+  for (const weekday of weekdays) {
+    if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7) continue
+    for (let slot = firstSlot; slot < lastSlot; slot += 1) {
+      if (slot >= 0 && slot < SLOTS_PER_DAY) {
+        slots.add(slotIndex(weekday - 1, slot))
+      }
+    }
+  }
+
+  return [...slots].sort((left, right) => left - right)
+}
+
 /** Expands stored half-open intervals into selected 30-minute slot indices. */
 export function intervalsToSlots(
   intervals: readonly PreferenceInterval[],

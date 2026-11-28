@@ -1,9 +1,9 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{AppState, error::ApiError},
@@ -64,6 +64,10 @@ pub struct CalendarMemberDto {
 pub struct GroupCalendarResponse {
     pub group: GroupInfoDto,
     pub viewer_timezone: String,
+    pub week_index: u8,
+    pub planning_weeks: u8,
+    pub plan_start_date: String,
+    pub current_week_index: u8,
     pub reference_week: ReferenceWeekDto,
     pub members: Vec<CalendarMemberDto>,
 }
@@ -73,22 +77,40 @@ pub struct GroupCalendarResponse {
 pub struct MemberCalendarResponse {
     pub group: GroupInfoDto,
     pub viewer_timezone: String,
+    pub week_index: u8,
+    pub planning_weeks: u8,
+    pub plan_start_date: String,
+    pub current_week_index: u8,
     pub reference_week: ReferenceWeekDto,
     pub member: CalendarMemberDto,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct WeekQuery {
+    /// Zero-based planned week index; defaults to the upcoming week.
+    pub week: Option<u8>,
 }
 
 pub async fn get_group_calendar(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     Path(group_id): Path<i64>,
+    Query(query): Query<WeekQuery>,
 ) -> Result<Json<GroupCalendarResponse>, ApiError> {
     let group = parse_group_id(group_id)?;
     let timezone = auth.require_timezone()?;
+    let week_index = query.week.unwrap_or(0);
 
-    let calendar =
-        calendar::group_calendar(&state.db, auth.0.id, group, state.clock.now(), timezone)
-            .await
-            .map_err(map_calendar_error)?;
+    let calendar = calendar::group_calendar(
+        &state.db,
+        auth.0.id,
+        group,
+        week_index,
+        state.clock.now(),
+        timezone,
+    )
+    .await
+    .map_err(map_calendar_error)?;
 
     Ok(Json(GroupCalendarResponse {
         group: GroupInfoDto {
@@ -96,6 +118,10 @@ pub async fn get_group_calendar(
             name: calendar.group_name,
         },
         viewer_timezone: calendar.viewer_timezone.name().to_owned(),
+        week_index: calendar.week_index,
+        planning_weeks: calendar.planning_weeks.get(),
+        plan_start_date: calendar.plan_start_date.format("%Y-%m-%d").to_string(),
+        current_week_index: calendar.current_week_index,
         reference_week: reference_week_dto(
             calendar.week.start_date,
             calendar.week.end_date,
@@ -115,16 +141,19 @@ pub async fn get_member_calendar(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     Path((group_id, member_id)): Path<(i64, i64)>,
+    Query(query): Query<WeekQuery>,
 ) -> Result<Json<MemberCalendarResponse>, ApiError> {
     let group = parse_group_id(group_id)?;
     let member = UserId::new(member_id).map_err(|_| ApiError::validation("invalid member id"))?;
     let timezone = auth.require_timezone()?;
+    let week_index = query.week.unwrap_or(0);
 
     let calendar = calendar::member_calendar(
         &state.db,
         auth.0.id,
         group,
         member,
+        week_index,
         state.clock.now(),
         timezone,
     )
@@ -143,6 +172,10 @@ pub async fn get_member_calendar(
             name: calendar.group_name,
         },
         viewer_timezone: calendar.viewer_timezone.name().to_owned(),
+        week_index: calendar.week_index,
+        planning_weeks: calendar.planning_weeks.get(),
+        plan_start_date: calendar.plan_start_date.format("%Y-%m-%d").to_string(),
+        current_week_index: calendar.current_week_index,
         reference_week: reference_week_dto(
             calendar.week.start_date,
             calendar.week.end_date,
@@ -217,6 +250,7 @@ pub(crate) fn map_calendar_error(error: CalendarError) -> ApiError {
             ApiError::internal()
         }
         CalendarError::MemberNotFound(_) => ApiError::member_not_found(),
+        CalendarError::WeekOutOfRange { .. } => ApiError::validation("invalid planned week"),
         CalendarError::Time(_) | CalendarError::CorruptData(_) => {
             tracing::error!("calendar timezone conversion failed");
             ApiError::internal()

@@ -17,6 +17,7 @@ pub struct GroupDto {
     pub role: &'static str,
     pub color: String,
     pub member_count: i64,
+    pub planning_weeks: u8,
     pub setup_completed: bool,
 }
 
@@ -45,6 +46,7 @@ pub async fn list_groups(
                     role: group.role.as_db(),
                     color: group.color,
                     member_count: group.member_count,
+                    planning_weeks: group.planning_weeks.get(),
                     setup_completed,
                 }
             })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 
 import { mdiAccountGroupOutline, mdiChevronRight, mdiRefresh } from '@mdi/js'
 
@@ -11,6 +11,7 @@ import {
   fetchPreferences,
   savePreferences,
 } from '../api/client'
+import type { WeekPreferenceInput } from '../api/client'
 import { describeError } from '../api/errors'
 import { useAsyncResource } from '../composables/useAsyncResource'
 import { ru } from '../i18n/ru'
@@ -19,9 +20,10 @@ import {
   memberRoleLabel,
   memberSetupLabel,
 } from '../planner/names'
-import type { CalendarMember, GroupDto, PreferenceInterval } from '../types/api'
+import type { CalendarMember, GroupDto } from '../types/api'
 import AsyncState from './AsyncState.vue'
 import CalendarEditor from './CalendarEditor.vue'
+import WeekNav from './WeekNav.vue'
 
 // Read-only views are only needed after the user opens their tab; loading them
 // lazily keeps the initial Mini App bundle focused on the editor.
@@ -50,6 +52,7 @@ const snackbar = ref(false)
 
 type GroupTab = 'mine' | 'combined' | 'members' | 'best'
 const activeTab = ref<GroupTab>('mine')
+const weekIndex = ref(0)
 
 const {
   data: preferences,
@@ -62,6 +65,9 @@ const {
   (groupId) => fetchPreferences(props.initData, groupId),
   ru.planner.loadError,
 )
+
+const weeks = computed(() => preferences.value?.weeks ?? [])
+
 const {
   data: calendar,
   loading: calendarLoading,
@@ -70,7 +76,10 @@ const {
   retry: retryCalendar,
   reset: resetCalendar,
 } = useAsyncResource(
-  (groupId) => fetchGroupCalendar(props.initData, groupId),
+  (key) => {
+    const [groupId, week] = splitWeekKey(key)
+    return fetchGroupCalendar(props.initData, groupId, week)
+  },
   ru.planner.calendarLoadError,
 )
 const {
@@ -81,7 +90,10 @@ const {
   retry: retryBestTime,
   reset: resetBestTime,
 } = useAsyncResource(
-  (groupId) => fetchBestTime(props.initData, groupId),
+  (key) => {
+    const [groupId, week] = splitWeekKey(key)
+    return fetchBestTime(props.initData, groupId, week)
+  },
   ru.planner.bestLoadError,
 )
 const {
@@ -93,10 +105,8 @@ const {
   reset: resetMember,
 } = useAsyncResource(
   (key) => {
-    const separator = key.indexOf(':')
-    const groupId = key.slice(0, separator)
-    const memberId = key.slice(separator + 1)
-    return fetchMemberCalendar(props.initData, groupId, memberId)
+    const [groupId, memberId, week] = splitMemberKey(key)
+    return fetchMemberCalendar(props.initData, groupId, memberId, week)
   },
   ru.planner.memberScheduleError,
 )
@@ -106,12 +116,32 @@ const selectedMember = ref<CalendarMember | null>(null)
 onMounted(loadGroups)
 
 watch(activeTab, (tab) => {
-  // Payloads are cached per group and invalidated by a save, so switching tabs
-  // must not trigger another expensive calendar calculation.
-  if (tab === 'combined' || tab === 'members') {
+  // Payloads are cached per group and week, so switching tabs must not trigger
+  // another expensive calendar calculation.
+  if (tab === 'combined') {
     ensureCalendar()
   } else if (tab === 'best') {
     ensureBestTime()
+  } else if (tab === 'members') {
+    if (selectedMember.value) {
+      reloadSelectedMember()
+    } else {
+      ensureCalendar()
+    }
+  }
+})
+
+watch(weekIndex, () => {
+  if (activeTab.value === 'combined') {
+    ensureCalendar()
+  } else if (activeTab.value === 'best') {
+    ensureBestTime()
+  } else if (activeTab.value === 'members') {
+    if (selectedMember.value) {
+      reloadSelectedMember()
+    } else {
+      ensureCalendar()
+    }
   }
 })
 
@@ -169,12 +199,14 @@ async function selectGroup(group: GroupDto, checkDirty = true): Promise<void> {
   saveError.value = null
   dirty.value = false
   activeTab.value = 'mine'
+  weekIndex.value = 0
   resetPreferences()
   resetCalendar()
   resetBestTime()
   resetMember()
   selectedMember.value = null
-  await runPreferences(group.id)
+  const loaded = await runPreferences(group.id)
+  weekIndex.value = loaded?.current_week_index ?? 0
 }
 
 function requestGroupChange(id: string | null): void {
@@ -204,28 +236,45 @@ function retryPreferencesLoad(): void {
   if (group) void retryPreferences(group.id)
 }
 
+function splitWeekKey(key: string): [string, number] {
+  const separator = key.lastIndexOf(':')
+  return [
+    key.slice(0, separator),
+    Number(key.slice(separator + 1)) || 0,
+  ]
+}
+
+function splitMemberKey(key: string): [string, string, number] {
+  const [groupId = '', memberId = '', week = '0'] = key.split(':')
+  return [groupId, memberId, Number(week) || 0]
+}
+
+function weekKey(groupId: string): string {
+  return `${groupId}:${weekIndex.value}`
+}
+
+function memberKey(groupId: string, memberId: string): string {
+  return `${groupId}:${memberId}:${weekIndex.value}`
+}
+
 function ensureCalendar(force = false): void {
   const group = selected.value
-  if (group) void runCalendar(group.id, force)
+  if (group) void runCalendar(weekKey(group.id), force)
 }
 
 function ensureBestTime(force = false): void {
   const group = selected.value
-  if (group) void runBestTime(group.id, force)
+  if (group) void runBestTime(weekKey(group.id), force)
 }
 
 function retryCalendarLoad(): void {
   const group = selected.value
-  if (group) void retryCalendar(group.id)
+  if (group) void retryCalendar(weekKey(group.id))
 }
 
 function retryBestTimeLoad(): void {
   const group = selected.value
-  if (group) void retryBestTime(group.id)
-}
-
-function memberKey(groupId: string, memberId: string): string {
-  return `${groupId}:${memberId}`
+  if (group) void retryBestTime(weekKey(group.id))
 }
 
 function selectMember(member: CalendarMember): void {
@@ -234,6 +283,14 @@ function selectMember(member: CalendarMember): void {
 
   selectedMember.value = member
   void runMember(memberKey(group.id, member.user_id))
+}
+
+function reloadSelectedMember(): void {
+  const group = selected.value
+  const member = selectedMember.value
+  if (group && member) {
+    void runMember(memberKey(group.id, member.user_id))
+  }
 }
 
 function backToMembers(): void {
@@ -249,7 +306,7 @@ function retryMember(): void {
   }
 }
 
-async function handleSave(intervals: PreferenceInterval[]): Promise<void> {
+async function handleSave(weeks: WeekPreferenceInput[]): Promise<void> {
   const group = selected.value
   if (!group) return
 
@@ -257,8 +314,12 @@ async function handleSave(intervals: PreferenceInterval[]): Promise<void> {
   saveError.value = null
 
   try {
-    const response = await savePreferences(props.initData, group.id, intervals)
-    const updated = { ...group, setup_completed: response.setup_completed }
+    const response = await savePreferences(props.initData, group.id, weeks)
+    const updated = {
+      ...group,
+      planning_weeks: response.planning_weeks,
+      setup_completed: response.weeks.every((week) => week.setup_completed),
+    }
     groups.value = groups.value.map((candidate) =>
       candidate.id === group.id ? updated : candidate,
     )
@@ -356,8 +417,32 @@ async function handleSave(intervals: PreferenceInterval[]): Promise<void> {
               />
             </template>
             <v-card-title>{{ selected.name }}</v-card-title>
+            <v-card-subtitle>
+              {{ ru.planner.weeksPlanned(selected.planning_weeks) }}
+            </v-card-subtitle>
           </v-card-item>
         </v-card>
+
+        <v-alert
+          v-if="preferences?.plan_expired"
+          type="warning"
+          variant="tonal"
+          density="comfortable"
+          class="mb-3"
+        >
+          {{
+            selected.role === 'owner'
+              ? ru.planner.planExpiredOwner
+              : ru.planner.planExpiredMember
+          }}
+        </v-alert>
+
+        <WeekNav
+          v-if="preferences"
+          v-model="weekIndex"
+          :weeks="weeks"
+          :disabled="saving"
+        />
 
         <v-tabs
           v-model="activeTab"
@@ -384,10 +469,13 @@ async function handleSave(intervals: PreferenceInterval[]): Promise<void> {
               :key="selected.id"
               :group="selected"
               :preferences="preferences"
+              :week-index="weekIndex"
+              :active="activeTab === 'mine'"
               :saving="saving"
               :save-error="saveError"
               @save="handleSave"
               @dirty="dirty = $event"
+              @select-week="weekIndex = $event"
             />
           </AsyncState>
         </div>

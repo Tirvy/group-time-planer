@@ -13,10 +13,12 @@ pub const GENERIC_ERROR: &str = "Что-то пошло не так. Попро�
 pub const CREATE_ERROR: &str = "Не удалось создать группу. Попробуйте позже.";
 pub const INVITATION_ERROR: &str = "Не удалось создать приглашение. Попробуйте позже.";
 pub const INVITATION_LINK_ERROR: &str = "Не удалось получить ссылку-приглашение. Попробуйте позже.";
-pub const INVALID_INVITATION: &str = "Приглашение недействительно, отозвано или истекло.";
+pub const INVALID_INVITATION_ALERT: &str = "Приглашение недействительно или истекло.";
 pub const UNKNOWN_COMMAND: &str =
     "Неизвестная команда. Откройте /help, чтобы увидеть доступные команды.";
 pub const CREATE_PROMPT: &str = "Отправьте название новой группы (до 64 символов).";
+pub const CREATE_WEEKS_PROMPT: &str =
+    "На сколько недель вперёд планируем? Выберите от 1 до 4 недель.";
 pub const CREATE_PROMPT_AGAIN: &str =
     "Вы уже начали создание группы. Отправьте название (до 64 символов) или другую команду.";
 pub const CREATE_EXPIRED: &str =
@@ -59,12 +61,22 @@ pub fn start(name: &str) -> String {
     )
 }
 
+/// Explains the most likely cause and the only useful next step: a new link
+/// from the owner. The accompanying keyboard offers groups and help.
+pub fn invalid_invitation() -> String {
+    "Приглашение недействительно, отозвано или истекло.\n\n\
+     Попросите владельца группы отправить новую ссылку-приглашение. \
+     Ссылка действует, пока владелец её не отзовёт."
+        .to_owned()
+}
+
 pub fn help() -> String {
     "Raid Scheduler — недельный планировщик для небольших групп.\n\n\
      Доступные команды:\n\
-     /create — создать группу\n\
+     /create — создать группу и выбрать 1–4 недели плана\n\
      /groups — мои группы и выбор активной\n\
      /calendar — открыть календарь в Mini App\n\
+     /period — изменить период планирования (владелец)\n\
      /invite — пригласить участников (владелец)\n\
      /members — участники и статус календарей\n\
      /besttime — лучшее время по доступности\n\
@@ -92,18 +104,74 @@ pub fn name_error(error: &GroupNameError) -> String {
     }
 }
 
-pub fn group_created(name: &str, invite_url: Option<&str>) -> String {
+pub fn group_created(
+    name: &str,
+    planning_weeks: u8,
+    plan_start_date: chrono::NaiveDate,
+    invite_url: Option<&str>,
+) -> String {
+    let horizon = weeks_label(planning_weeks);
+    let start = plan_start_date.format("%d.%m.%Y");
     match invite_url {
         Some(url) => format!(
-            "Группа «{name}» создана. Приглашение по ссылке — {url}\n\n\
+            "Группа «{name}» создана. Планируем {horizon} с {start}.\n\
+             Приглашение по ссылке — {url}\n\n\
              Вы указаны как владелец и первый участник."
         ),
         None => format!(
-            "Группа «{name}» создана. Приглашение создать не удалось — \
-             откройте /invite, чтобы получить ссылку.\n\n\
+            "Группа «{name}» создана. Планируем {horizon} с {start}.\n\
+             Приглашение создать не удалось — откройте /invite, чтобы получить ссылку.\n\n\
              Вы указаны как владелец и первый участник."
         ),
     }
+}
+
+pub const PERIOD_UPDATED_TOAST: &str = "Период обновлён";
+
+pub fn period_prompt(group_name: &str, current_weeks: u8) -> String {
+    format!(
+        "Период группы «{group_name}»: {}.\n\n\
+         Выберите новый период — от 1 до 4 недель начиная с текущей недели. \
+         Отметки, которые попадают в новый период, сохранятся. \
+         Новые недели получат последний сохранённый вариант как заготовку.",
+        weeks_label(current_weeks)
+    )
+}
+
+pub fn period_updated(
+    group_name: &str,
+    planning_weeks: u8,
+    start_date: chrono::NaiveDate,
+    end_date: chrono::NaiveDate,
+) -> String {
+    format!(
+        "Период группы «{group_name}» изменён: {}, с {} по {}.\n\n\
+         Совпадающие недели сохранены. Новые недели заполнены последним \
+         сохранённым вариантом — проверьте их в календаре.",
+        weeks_label(planning_weeks),
+        start_date.format("%d.%m.%Y"),
+        end_date.format("%d.%m.%Y")
+    )
+}
+
+fn period_range(group: &GroupSummary) -> String {
+    let last_offset = 7 * i64::from(group.planning_weeks.get()) - 1;
+    let end = group.plan_start_date + chrono::Duration::days(last_offset);
+    format!(
+        "{} — {}",
+        group.plan_start_date.format("%d.%m.%Y"),
+        end.format("%d.%m.%Y")
+    )
+}
+
+/// Russian pluralization for the planning horizon.
+pub fn weeks_label(count: u8) -> String {
+    let word = match count {
+        1 => "неделя",
+        2..=4 => "недели",
+        _ => "недель",
+    };
+    format!("{count} {word}")
 }
 
 pub fn group_line(group: &GroupSummary, active: bool) -> String {
@@ -121,10 +189,14 @@ pub fn group_line(group: &GroupSummary, active: bool) -> String {
 pub fn group_details(group: &GroupSummary) -> String {
     format!(
         "Активная группа: {}\n\n\
+         Планируем: {}\n\
+         Период: {}\n\
          Участников: {} из {}\n\
          Ваша роль: {}\n\
          Ваш календарь: {}",
         group.name.as_str(),
+        weeks_label(group.planning_weeks.get()),
+        period_range(group),
         group.member_count,
         MAX_GROUP_MEMBERS,
         role_label(group),
@@ -461,7 +533,7 @@ pub fn available_by(count: usize) -> String {
 mod tests {
     use super::*;
     use crate::{
-        domain::{GroupId, MemberRole, TelegramId, UserId},
+        domain::{GroupId, MemberRole, PlanningWeeks, TelegramId, UserId},
         services::{groups::GroupSummary, invitations::InvitationPreview, members::MemberSummary},
     };
 
@@ -491,6 +563,8 @@ mod tests {
             role: MemberRole::Owner,
             color: "#4DD0E1".to_owned(),
             member_count: 2,
+            planning_weeks: PlanningWeeks::new(1).unwrap(),
+            plan_start_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(),
             setup_completed_at: None,
         }
     }
@@ -539,18 +613,51 @@ mod tests {
     }
 
     #[test]
-    fn group_created_includes_invitation_link_when_available() {
-        let text = group_created("Тестирование", Some("https://t.me/test_bot?start=abc123"));
+    fn group_created_includes_planning_horizon_and_invitation_link() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let text = group_created(
+            "Тестирование",
+            4,
+            start,
+            Some("https://t.me/test_bot?start=abc123"),
+        );
         assert_eq!(
             text,
-            "Группа «Тестирование» создана. Приглашение по ссылке — \
-             https://t.me/test_bot?start=abc123\n\n\
+            "Группа «Тестирование» создана. Планируем 4 недели с 30.11.2026.\n\
+             Приглашение по ссылке — https://t.me/test_bot?start=abc123\n\n\
              Вы указаны как владелец и первый участник."
         );
 
-        let fallback = group_created("Тестирование", None);
+        let fallback = group_created("Тестирование", 1, start, None);
         assert!(fallback.contains("Приглашение создать не удалось"));
         assert!(fallback.contains("/invite"));
+    }
+
+    #[test]
+    fn period_texts_explain_the_new_range() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let end = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+
+        assert!(period_prompt("Рейд", 2).contains("2 недели"));
+        let updated = period_updated("Рейд", 4, start, end);
+        assert!(updated.contains("4 недели"));
+        assert!(updated.contains("30.11.2026"));
+        assert!(updated.contains("27.12.2026"));
+    }
+
+    #[test]
+    fn pluralizes_planning_weeks() {
+        assert_eq!(weeks_label(1), "1 неделя");
+        assert_eq!(weeks_label(2), "2 недели");
+        assert_eq!(weeks_label(3), "3 недели");
+        assert_eq!(weeks_label(4), "4 недели");
+    }
+
+    #[test]
+    fn invalid_invitation_explains_recovery() {
+        let text = invalid_invitation();
+        assert!(text.contains("владельца группы"));
+        assert!(text.contains("новую ссылку-приглашение"));
     }
 
     #[test]

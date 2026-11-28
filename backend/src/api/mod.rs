@@ -27,7 +27,8 @@ use crate::{auth::AuthSettings, services::clock::Clock};
 
 pub use error::ApiError;
 
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+// A full four-week save can contain up to 1344 intervals.
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 
 /// How long a rendered timetable may be reused for identical calendar input.
 pub const PNG_CACHE_TTL: Duration = Duration::from_secs(60);

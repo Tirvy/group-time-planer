@@ -1,7 +1,7 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::{
-    domain::{GroupId, IanaTimezone, UserId},
+    domain::{GroupId, IanaTimezone, PlanningWeeks, UserId},
     services::{
         calendar::{CalendarMember, GroupCalendar},
         timezone::{self, ReferenceWeek, TimeError},
@@ -31,6 +31,10 @@ pub struct BestTime {
     pub group_id: GroupId,
     pub group_name: String,
     pub viewer_timezone: IanaTimezone,
+    pub week_index: u8,
+    pub planning_weeks: PlanningWeeks,
+    pub plan_start_date: NaiveDate,
+    pub current_week_index: u8,
     pub week: ReferenceWeek,
     pub total_member_count: usize,
     pub configured_member_count: usize,
@@ -122,6 +126,10 @@ pub fn rank(calendar: &GroupCalendar) -> Result<BestTime, TimeError> {
         group_id: calendar.group_id,
         group_name: calendar.group_name.clone(),
         viewer_timezone: calendar.viewer_timezone,
+        week_index: calendar.week_index,
+        planning_weeks: calendar.planning_weeks,
+        plan_start_date: calendar.plan_start_date,
+        current_week_index: calendar.current_week_index,
         week: calendar.week.clone(),
         total_member_count: calendar.members.len(),
         configured_member_count: configured.len(),
@@ -136,7 +144,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        domain::{MemberRole, PreferenceInterval, SetupState, UserId, Weekday},
+        domain::{MemberRole, PlanningWeeks, PreferenceInterval, SetupState, UserId, Weekday},
         services::{
             calendar::CalendarMember,
             timezone::{convert_schedule, reference_week},
@@ -191,6 +199,10 @@ mod tests {
             group_id: GroupId::new(1).unwrap(),
             group_name: "Test".to_owned(),
             viewer_timezone: week.timezone,
+            week_index: 0,
+            planning_weeks: PlanningWeeks::new(1).unwrap(),
+            plan_start_date: week.start_date,
+            current_week_index: 0,
             week,
             members,
         }

@@ -4,4 +4,4 @@ export type GroupDto = {
 /**
  * Internal group ID serialized as a string.
  */
-id: string, name: string, role: "owner" | "member", color: string, member_count: bigint, setup_completed: boolean, };
+id: string, name: string, role: "owner" | "member", color: string, member_count: bigint, planning_weeks: number, setup_completed: boolean, };

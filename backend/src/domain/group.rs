@@ -4,6 +4,70 @@ pub const MAX_GROUP_MEMBERS: usize = 20;
 /// Maximum group name length in Unicode characters (not bytes).
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 
+/// Groups plan at least the upcoming week and at most four weeks ahead.
+pub const MIN_PLANNING_WEEKS: u8 = 1;
+pub const MAX_PLANNING_WEEKS: u8 = 4;
+pub const DEFAULT_PLANNING_WEEKS: u8 = 1;
+
+/// Number of consecutive Monday–Sunday weeks a group plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlanningWeeks(u8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("planning weeks must be between {MIN_PLANNING_WEEKS} and {MAX_PLANNING_WEEKS}")]
+pub struct PlanningWeeksError;
+
+impl PlanningWeeks {
+    pub fn new(value: u8) -> Result<Self, PlanningWeeksError> {
+        if (MIN_PLANNING_WEEKS..=MAX_PLANNING_WEEKS).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(PlanningWeeksError)
+        }
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Zero-based week indices that belong to this plan.
+    pub fn indices(self) -> impl Iterator<Item = u8> {
+        0..self.0
+    }
+
+    pub fn contains(self, week_index: u8) -> bool {
+        week_index < self.0
+    }
+}
+
+impl Default for PlanningWeeks {
+    fn default() -> Self {
+        Self(DEFAULT_PLANNING_WEEKS)
+    }
+}
+
+#[cfg(test)]
+mod planning_weeks_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_one_to_four_weeks() {
+        for value in MIN_PLANNING_WEEKS..=MAX_PLANNING_WEEKS {
+            assert_eq!(PlanningWeeks::new(value).unwrap().get(), value);
+        }
+        assert!(PlanningWeeks::new(0).is_err());
+        assert!(PlanningWeeks::new(5).is_err());
+    }
+
+    #[test]
+    fn contains_only_planned_zero_based_indices() {
+        let plan = PlanningWeeks::new(3).unwrap();
+        assert_eq!(plan.indices().collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert!(plan.contains(2));
+        assert!(!plan.contains(3));
+    }
+}
+
 /// Trimmed, validated group display name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GroupName(String);

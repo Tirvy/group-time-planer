@@ -1,35 +1,145 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import { mdiCheckCircleOutline, mdiCircleEditOutline } from '@mdi/js'
+import {
+  mdiCheckCircleOutline,
+  mdiCircleEditOutline,
+  mdiContentCopy,
+  mdiRedo,
+  mdiUndo,
+} from '@mdi/js'
 
+import type { WeekPreferenceInput } from '../api/client'
 import { ru } from '../i18n/ru'
-import { intervalsToSlots, sameSlots, slotsToIntervals } from '../planner/model'
-import type { GroupDto, PreferenceInterval, PreferencesResponse } from '../types/api'
+import {
+  intervalsToSlots,
+  rangeSlots,
+  sameSlots,
+  slotsToIntervals,
+} from '../planner/model'
+import type { GroupDto, PreferencesResponse } from '../types/api'
 import WeekGrid from './WeekGrid.vue'
 
 const props = defineProps<{
   group: GroupDto
   preferences: PreferencesResponse
+  weekIndex: number
   saving: boolean
   saveError: string | null
+  /** False while another planner tab is visible; disables global shortcuts. */
+  active?: boolean
 }>()
 
 const emit = defineEmits<{
-  save: [intervals: PreferenceInterval[]]
+  save: [weeks: WeekPreferenceInput[]]
   dirty: [value: boolean]
+  selectWeek: [index: number]
 }>()
 
-const savedSlots = ref<number[]>(intervalsToSlots(props.preferences.intervals))
-const selectedSlots = ref<number[]>([...savedSlots.value])
+interface HistoryEntry {
+  board: number[][]
+  weekIndex: number
+}
 
-const dirty = computed(() => !sameSlots(selectedSlots.value, savedSlots.value))
-const pending = computed(() => !props.preferences.setup_completed)
+function boardFrom(preferences: PreferencesResponse): number[][] {
+  const board = Array.from(
+    { length: preferences.planning_weeks },
+    (): number[] => [],
+  )
+  for (const week of preferences.weeks) {
+    if (week.week_index < board.length) {
+      board[week.week_index] = intervalsToSlots(week.intervals)
+    }
+  }
+  return board
+}
+
+function setupFrom(preferences: PreferencesResponse): boolean[] {
+  const setup = Array.from(
+    { length: preferences.planning_weeks },
+    () => false,
+  )
+  for (const week of preferences.weeks) {
+    if (week.week_index < setup.length) {
+      setup[week.week_index] = week.setup_completed
+    }
+  }
+  return setup
+}
+
+// Drafts and history cover every planned week. The grid shows one week at a
+// time, while copy, save and undo work across the whole plan.
+const drafts = ref<number[][]>(boardFrom(props.preferences))
+const saved = ref<number[][]>(boardFrom(props.preferences))
+const setup = ref<boolean[]>(setupFrom(props.preferences))
+
+const undoStack = ref<HistoryEntry[]>([])
+const redoStack = ref<HistoryEntry[]>([])
+const copyOpen = ref(false)
+const copiedSnackbar = ref(false)
+
+let burstTimer: number | undefined
+let burstOpen = false
+
+const pending = computed(() => !setup.value[props.weekIndex])
 const completedEmpty = computed(
-  () => props.preferences.setup_completed && savedSlots.value.length === 0,
+  () => !pending.value && (saved.value[props.weekIndex]?.length ?? 0) === 0,
+)
+const dirty = computed(() =>
+  drafts.value.some((slots, index) =>
+    !sameSlots(slots, saved.value[index] ?? []),
+  ),
 )
 const canSave = computed(
   () => (dirty.value || pending.value) && !props.saving,
+)
+const canUndo = computed(() => undoStack.value.length > 0 && !props.saving)
+const canRedo = computed(() => redoStack.value.length > 0 && !props.saving)
+const showActionBar = computed(
+  () => dirty.value || pending.value || canUndo.value || canRedo.value,
+)
+const copySource = computed(() => props.weekIndex + 1)
+const copyTargets = computed(() => props.preferences.planning_weeks - 1)
+const showCopy = computed(() => props.preferences.planning_weeks > 1)
+
+const activeSlots = computed({
+  get: () => drafts.value[props.weekIndex] ?? [],
+  set: (value: number[]) => {
+    recordChange(true)
+    drafts.value = drafts.value.map((slots, index) =>
+      index === props.weekIndex ? [...value] : slots,
+    )
+  },
+})
+
+interface SlotPreset {
+  key: string
+  label: string
+  slots: number[]
+}
+
+// First-run shortcuts. They only prefill the grid so the member can review and
+// adjust the selection before saving; presets never save on their own.
+const presets: SlotPreset[] = [
+  {
+    key: 'weekday-evenings',
+    label: ru.planner.presetWeekdayEvenings,
+    slots: rangeSlots([1, 2, 3, 4, 5], 19 * 60, 22 * 60),
+  },
+  {
+    key: 'weekend-afternoons',
+    label: ru.planner.presetWeekendAfternoons,
+    slots: rangeSlots([6, 7], 12 * 60, 18 * 60),
+  },
+  {
+    key: 'every-evening',
+    label: ru.planner.presetEveryEvening,
+    slots: rangeSlots([1, 2, 3, 4, 5, 6, 7], 20 * 60, 23 * 60),
+  },
+]
+
+const showPresets = computed(
+  () => pending.value && (drafts.value[props.weekIndex]?.length ?? 0) === 0,
 )
 
 watch(
@@ -39,28 +149,141 @@ watch(
 )
 
 watch(
+  () => props.weekIndex,
+  () => {
+    // A gesture on a different week must be its own undo step.
+    window.clearTimeout(burstTimer)
+    burstOpen = false
+  },
+)
+
+watch(
   () => props.preferences,
   (preferences) => {
-    const slots = intervalsToSlots(preferences.intervals)
-    savedSlots.value = slots
-    selectedSlots.value = [...slots]
+    drafts.value = boardFrom(preferences)
+    saved.value = boardFrom(preferences)
+    setup.value = setupFrom(preferences)
+    resetHistory()
   },
   { deep: true },
 )
 
+function cloneBoard(board: number[][]): number[][] {
+  return board.map((slots) => [...slots])
+}
+
+/**
+ * Snapshots the current drafts before a change. Grid interactions are
+ * coalesced so one drag or tap burst becomes a single undo step; preset, copy
+ * and reset are always discrete steps.
+ */
+function recordChange(coalesce: boolean): void {
+  window.clearTimeout(burstTimer)
+  if (!coalesce || !burstOpen) {
+    undoStack.value.push({
+      board: cloneBoard(drafts.value),
+      weekIndex: props.weekIndex,
+    })
+    if (undoStack.value.length > 100) {
+      undoStack.value.shift()
+    }
+  }
+  redoStack.value = []
+  burstOpen = coalesce
+  if (coalesce) {
+    burstTimer = window.setTimeout(() => {
+      burstOpen = false
+    }, 400)
+  }
+}
+
+function resetHistory(): void {
+  window.clearTimeout(burstTimer)
+  burstOpen = false
+  undoStack.value = []
+  redoStack.value = []
+}
+
+function undo(): void {
+  const previous = undoStack.value.pop()
+  if (!previous) return
+  window.clearTimeout(burstTimer)
+  burstOpen = false
+  redoStack.value.push({
+    board: cloneBoard(drafts.value),
+    weekIndex: props.weekIndex,
+  })
+  drafts.value = cloneBoard(previous.board)
+  if (previous.weekIndex !== props.weekIndex) {
+    emit('selectWeek', previous.weekIndex)
+  }
+}
+
+function redo(): void {
+  const next = redoStack.value.pop()
+  if (!next) return
+  window.clearTimeout(burstTimer)
+  burstOpen = false
+  undoStack.value.push({
+    board: cloneBoard(drafts.value),
+    weekIndex: props.weekIndex,
+  })
+  drafts.value = cloneBoard(next.board)
+  if (next.weekIndex !== props.weekIndex) {
+    emit('selectWeek', next.weekIndex)
+  }
+}
+
+function applyPreset(preset: SlotPreset): void {
+  if (props.saving) return
+  recordChange(false)
+  drafts.value = drafts.value.map((slots, index) =>
+    index === props.weekIndex ? [...preset.slots] : slots,
+  )
+}
+
+function resetToSaved(): void {
+  if (!dirty.value) return
+  recordChange(false)
+  drafts.value = saved.value.map((slots) => [...slots])
+}
+
+function requestCopy(): void {
+  if (!showCopy.value || props.saving) return
+  copyOpen.value = true
+}
+
+function confirmCopy(): void {
+  copyOpen.value = false
+  recordChange(false)
+  const source = [...(drafts.value[props.weekIndex] ?? [])]
+  drafts.value = drafts.value.map(() => [...source])
+  copiedSnackbar.value = true
+}
+
 function requestSave(): void {
   if (!canSave.value) return
-  emit('save', slotsToIntervals(selectedSlots.value))
-}
+  const weeks: WeekPreferenceInput[] = []
 
-function discard(): void {
-  if (!dirty.value) return
-  selectedSlots.value = [...savedSlots.value]
-}
+  for (let index = 0; index < drafts.value.length; index += 1) {
+    const changed = !sameSlots(
+      drafts.value[index] ?? [],
+      saved.value[index] ?? [],
+    )
+    // Pressing Save while a pending week is open declares that week, even if
+    // it is intentionally empty.
+    const completesCurrent = index === props.weekIndex && !setup.value[index]
+    if (changed || completesCurrent) {
+      weeks.push({
+        week_index: index,
+        intervals: slotsToIntervals(drafts.value[index] ?? []),
+      })
+    }
+  }
 
-function clearAll(): void {
-  if (selectedSlots.value.length === 0) return
-  selectedSlots.value = []
+  if (weeks.length > 0) {
+    emit('save', weeks)
+  }
 }
 
 function handleBeforeUnload(event: BeforeUnloadEvent): void {
@@ -69,15 +292,44 @@ function handleBeforeUnload(event: BeforeUnloadEvent): void {
   event.returnValue = ''
 }
 
-onMounted(() => window.addEventListener('beforeunload', handleBeforeUnload))
-onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnload))
+function handleKeydown(event: KeyboardEvent): void {
+  if (props.active === false || props.saving || copyOpen.value) return
+  if (!(event.ctrlKey || event.metaKey)) return
+  if (event.key.toLowerCase() !== 'z') return
+
+  const target = event.target as HTMLElement | null
+  if (
+    target?.closest(
+      'input, textarea, select, [contenteditable="true"]',
+    )
+  ) {
+    return
+  }
+
+  event.preventDefault()
+  if (event.shiftKey) {
+    redo()
+  } else {
+    undo()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  window.addEventListener('keydown', handleKeydown)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  window.removeEventListener('keydown', handleKeydown)
+  window.clearTimeout(burstTimer)
+})
 </script>
 
 <template>
   <v-card
     variant="tonal"
     class="calendar-card"
-    :class="{ 'calendar-card--actions': dirty }"
+    :class="{ 'calendar-card--actions': showActionBar }"
   >
     <v-card-item>
       <div class="d-flex align-center flex-wrap ga-2">
@@ -90,6 +342,25 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
           </v-card-subtitle>
         </div>
         <v-spacer />
+        <v-btn
+          v-if="showCopy"
+          size="small"
+          variant="text"
+          color="primary"
+          :prepend-icon="mdiContentCopy"
+          :disabled="saving"
+          @click="requestCopy"
+        >
+          {{ ru.planner.copyWeek }}
+        </v-btn>
+        <v-chip
+          v-if="showCopy"
+          size="small"
+          color="primary"
+          variant="tonal"
+        >
+          {{ ru.planner.weekLabel(props.weekIndex) }}
+        </v-chip>
         <v-chip
           v-if="dirty"
           size="small"
@@ -131,6 +402,26 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
         {{ ru.planner.emptyCompletedBanner }}
       </v-alert>
 
+      <div v-if="showPresets" class="preset-block mb-3">
+        <p class="text-body-small text-medium-emphasis mb-2">
+          {{ ru.planner.presetsTitle }}
+          <span class="text-medium-emphasis">— {{ ru.planner.presetsHint }}</span>
+        </p>
+        <div class="d-flex flex-wrap ga-2">
+          <v-btn
+            v-for="preset in presets"
+            :key="preset.key"
+            size="small"
+            variant="tonal"
+            color="primary"
+            :disabled="saving"
+            @click="applyPreset(preset)"
+          >
+            {{ preset.label }}
+          </v-btn>
+        </div>
+      </div>
+
       <v-alert
         v-if="props.saveError"
         type="error"
@@ -157,7 +448,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
         </span>
       </div>
 
-      <WeekGrid v-model="selectedSlots" :color="props.group.color" />
+      <WeekGrid v-model="activeSlots" :color="props.group.color" />
 
       <p class="text-body-small text-medium-emphasis mt-2 mb-0">
         {{ ru.planner.hint }}
@@ -167,26 +458,37 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
 
   <v-slide-y-transition>
     <div
-      v-if="dirty"
+      v-if="showActionBar"
       class="action-bar"
       role="toolbar"
-      :aria-label="ru.planner.unsaved"
+      :aria-label="ru.planner.calendarActions"
     >
       <div class="action-bar__inner">
         <v-btn
+          icon
           variant="text"
-          :disabled="selectedSlots.length === 0 || props.saving"
-          @click="clearAll"
+          :disabled="!canUndo"
+          :aria-label="ru.planner.undoHint"
+          @click="undo"
         >
-          {{ ru.planner.clear }}
+          <v-icon :icon="mdiUndo" />
+        </v-btn>
+        <v-btn
+          icon
+          variant="text"
+          :disabled="!canRedo"
+          :aria-label="ru.planner.redoHint"
+          @click="redo"
+        >
+          <v-icon :icon="mdiRedo" />
         </v-btn>
         <v-spacer />
         <v-btn
           variant="text"
-          :disabled="props.saving"
-          @click="discard"
+          :disabled="!dirty || props.saving"
+          @click="resetToSaved"
         >
-          {{ ru.planner.discard }}
+          {{ ru.planner.reset }}
         </v-btn>
         <v-btn
           color="primary"
@@ -200,6 +502,28 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
       </div>
     </div>
   </v-slide-y-transition>
+
+  <v-dialog v-model="copyOpen" max-width="420">
+    <v-card>
+      <v-card-title>{{ ru.planner.copyWeekTitle }}</v-card-title>
+      <v-card-text>
+        {{ ru.planner.copyWeekBody(copySource, copyTargets) }}
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" @click="copyOpen = false">
+          {{ ru.common.cancel }}
+        </v-btn>
+        <v-btn color="primary" variant="flat" @click="confirmCopy">
+          {{ ru.planner.copyWeekConfirm }}
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-snackbar v-model="copiedSnackbar" color="success" :timeout="2500">
+    {{ ru.planner.copied }}
+  </v-snackbar>
 </template>
 
 <style scoped>

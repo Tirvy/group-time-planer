@@ -3,7 +3,7 @@
 Telegram bot + Telegram Mini App for coordinating recurring weekly group availability. The initial example is organizing a regular World of Warcraft Mythic+ group, but the product is game-agnostic.
 
 ## Product in one sentence
-A group shares a recurring weekly calendar where each member marks when they are **available**, sees everyone's individual availability in their own timezone, and gets a ranked view of the best overlapping times.
+A group shares a calendar for the coming 1–4 weeks where each member marks when they are **available**, sees everyone's individual availability in their own timezone, and gets a ranked view of the best overlapping times.
 
 ## Documentation map
 - [`docs/01-product-requirements.md`](docs/01-product-requirements.md): scope, terminology, product rules.
@@ -21,13 +21,16 @@ A group shares a recurring weekly calendar where each member marks when they are
 - SQLite database in project-local `data/app.db`, excluded from Git.
 - Vue 3 + Vite + Vuetify frontend.
 - Telegram Mini App authentication must be validated server-side.
-- Weekly Monday–Sunday calendar, 30-minute resolution.
+- 1–4 planned Monday–Sunday weeks, 30-minute resolution. The creator chooses the horizon at group creation; the owner can change it later with `/period`.
+- The plan is anchored to an absolute Monday, so past weeks keep their dates. The Mini App opens on the current week and shows a notice when the period has ended.
+- Each planned week has independent availability and setup state; the Mini App switches between weeks and can copy one week to all others.
+- Re-planning preserves availability by date and copies each member's latest saved pattern into new dates as an unsaved draft.
 - Per-user IANA timezone, selected on first calendar opening; same timezone controls preference interpretation and display.
-- Display the upcoming Monday–Sunday in the viewer's timezone.
+- Display the selected planned Monday–Sunday in the viewer's timezone.
 - Maximum 20 members per group.
-- Click and drag calendar editing.
+- Click and drag calendar editing with temporary drafts, undo and redo.
 - Members can view every member's individual calendar.
-- Timetable PNG generated from SVG; `/besttime` ranks declared availability for the reference week.
+- Timetable PNG generated from SVG; `/besttime` ranks declared availability for the current planned week.
 - No automated database backup feature in MVP.
 
 ## Important product language
@@ -69,8 +72,9 @@ API response types are generated from the Rust DTOs with `ts-rs`. Run `cargo tes
 
 ### Telegram bot
 - Put the token from @BotFather into `TELOXIDE_TOKEN` in `.env` or the environment. Without a token the backend runs API-only and logs a warning.
-- Implemented commands: `/start`, `/create`, `/groups`, `/calendar`, `/invite`, `/members`, `/leave`, `/transfer`, `/delete`, `/besttime`, `/timetable`, `/help`. All bot text is Russian; command identifiers are English.
-- `/create` asks for a group name in a guided step. A successful creation immediately returns the group's invitation deep link, so the owner can share it without running `/invite` separately. `/groups` lists memberships and lets the user choose the active group.
+- Implemented commands: `/start`, `/create`, `/groups`, `/calendar`, `/period`, `/invite`, `/members`, `/leave`, `/transfer`, `/delete`, `/besttime`, `/timetable`, `/help`. All bot text is Russian; command identifiers are English.
+- `/create` asks for a group name, then for a planning horizon of 1–4 weeks. A successful creation immediately returns the group's invitation deep link, so the owner can share it without running `/invite` separately. `/groups` lists memberships and lets the user choose the active group.
+- `/period` is owner-only. It starts a new 1–4 week period from the current Monday, keeps availability for overlapping dates, and copies each member's latest saved pattern into new dates as an unsaved draft.
 - `/invite` (owner only) creates a Telegram deep link. Opening the link shows a read-only preview; joining requires the explicit «Вступить в группу» button, and capacity/membership are revalidated at confirmation. The invitation message has a revoke button.
 - `/members` shows the owner first, then other members, with setup status. `/leave`, `/transfer` and `/delete` require confirmation and revalidate permissions server-side.
 - The active group and a pending "create" prompt are kept in memory for the single backend instance. After a restart the bot asks the user to choose again instead of relying on stale context.
@@ -79,12 +83,14 @@ API response types are generated from the Rust DTOs with `ts-rs`. Run `cargo tes
 ### Telegram Mini App
 - The frontend loads the official Telegram Web App SDK and sends the raw `initData` as `Authorization: tma <initData>` on API requests. The backend validates the HMAC signature with the bot token and rejects stale data (`INIT_DATA_MAX_AGE_SECS`, default 24 hours).
 - No app session cookie or client-provided user ID is trusted; every protected route resolves identity from validated `initData`.
-- API endpoints in this phase: `POST /api/auth/telegram`, `GET /api/me`, `PUT /api/me/timezone`, `GET /api/groups`, `GET /api/groups/{group_id}/preferences`, `PUT /api/groups/{group_id}/preferences`, `GET /api/groups/{group_id}/calendar`, `GET /api/groups/{group_id}/members/{member_id}/calendar`, `GET /api/groups/{group_id}/best-time`, `GET /api/groups/{group_id}/timetable.png`.
+- API endpoints in this phase: `POST /api/auth/telegram`, `GET /api/me`, `PUT /api/me/timezone`, `GET /api/groups`, `GET /api/groups/{group_id}/preferences`, `PUT /api/groups/{group_id}/preferences`, `GET /api/groups/{group_id}/calendar?week=N`, `GET /api/groups/{group_id}/members/{member_id}/calendar?week=N`, `GET /api/groups/{group_id}/best-time?week=N`, `GET /api/groups/{group_id}/timetable.png?week=N`. `week` is zero-based and defaults to the first planned week; the Mini App opens on the week containing today.
 - On the first calendar opening the Mini App requires an explicit IANA timezone choice. The same timezone interprets the user's recurring preferences and displays schedules. Changing it later requires a confirmation that explains both effects.
-- The Mini App lists the user's groups, lets them choose one explicitly when several exist, and shows a Monday–Sunday 30-minute grid. Tap toggles a slot; pointer drag paints or erases a range. Vertical touch scrolling is preserved, and keyboard activation works.
-- Selected slots mean **available**; empty slots mean **unavailable**. Saving an empty calendar is valid and marks setup completed (the member is unavailable all week); the UI distinguishes pending setup from completed-empty.
+- The Mini App lists the user's groups, lets them choose one explicitly when several exist, and shows the selected planned Monday–Sunday 30-minute grid. It opens on the current planned week; week buttons switch between the 1–4 planned weeks, and unsaved drafts survive switching. Tap toggles a slot; pointer drag paints or erases a range. Vertical touch scrolling is preserved, and keyboard activation works.
+- The editor keeps temporary drafts with undo/redo (buttons and Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z); one pointer gesture is one undo step. «Скопировать неделю» copies the current draft to all other planned weeks after confirmation. «Очистить» was replaced by undo.
+- Saving submits changed weeks plus a pending week the member explicitly saves. Selected slots mean **available**; empty slots mean **unavailable**. Saving an empty week is valid and marks that week completed (the member is unavailable all week); the UI distinguishes pending setup from completed-empty.
+- Combined, individual and best-time views follow the same selected week. The member's overall setup completes only when every planned week has been saved at least once.
 - Selected cells use the member's stable group color. The owner receives a best-effort notification when a non-owner's saved preferences change.
-- The combined view converts every member's recurring intervals into actual instants for the upcoming Monday–Sunday in the viewer's timezone, then shows 15-minute viewer slices with member color dots. The individual member view lists exact converted time ranges by day and shows the member's own timezone and current offset. The reference-week dates and viewer timezone are always shown.
+- The combined view converts every member's intervals for the selected planned week into actual instants in the viewer's timezone, then shows 15-minute viewer slices with member color dots. The individual member view lists exact converted time ranges by day and shows the member's own timezone and current offset. The reference-week dates and viewer timezone are always shown.
 - The Mini App follows Telegram's light/dark theme, including theme changes while it is open. Icons are inline SVG paths and the read-only tabs are lazy-loaded, keeping the transferred payload small.
 - DST policy: ambiguous local times use the earlier offset; nonexistent local times advance by the gap. Converted segments are split at viewer DST boundaries so wall-clock ranges stay ordered.
 - The best-time ranking counts configured members whose converted interval fully covers each boundary range. Pending members are excluded; completed members with an empty calendar stay in the denominator. Adjacent ranges with the same count and the same members are merged, each range lists which members are available, and the list can be filtered to ranges with at least two members.

@@ -8,6 +8,11 @@ import type {
   PreferencesResponse,
 } from '../types/api'
 
+export interface WeekPreferenceInput {
+  week_index: number
+  intervals: PreferenceInterval[]
+}
+
 interface ErrorEnvelope {
   error?: {
     code?: string
@@ -77,7 +82,7 @@ export async function fetchPreferences(
 export async function savePreferences(
   initData: string,
   groupId: string,
-  intervals: PreferenceInterval[],
+  weeks: WeekPreferenceInput[],
 ): Promise<PreferencesResponse> {
   return request<PreferencesResponse>(
     `/api/groups/${encodeURIComponent(groupId)}/preferences`,
@@ -87,7 +92,7 @@ export async function savePreferences(
         ...authHeaders(initData),
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ intervals }),
+      body: JSON.stringify({ weeks }),
     },
   )
 }
@@ -95,9 +100,10 @@ export async function savePreferences(
 export async function fetchGroupCalendar(
   initData: string,
   groupId: string,
+  week = 0,
 ): Promise<GroupCalendarResponse> {
   return request<GroupCalendarResponse>(
-    `/api/groups/${encodeURIComponent(groupId)}/calendar`,
+    `/api/groups/${encodeURIComponent(groupId)}/calendar${weekQuery(week)}`,
     { headers: authHeaders(initData) },
   )
 }
@@ -106,9 +112,10 @@ export async function fetchMemberCalendar(
   initData: string,
   groupId: string,
   memberId: string,
+  week = 0,
 ): Promise<MemberCalendarResponse> {
   return request<MemberCalendarResponse>(
-    `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/calendar`,
+    `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/calendar${weekQuery(week)}`,
     { headers: authHeaders(initData) },
   )
 }
@@ -116,11 +123,16 @@ export async function fetchMemberCalendar(
 export async function fetchBestTime(
   initData: string,
   groupId: string,
+  week = 0,
 ): Promise<BestTimeResponse> {
   return request<BestTimeResponse>(
-    `/api/groups/${encodeURIComponent(groupId)}/best-time`,
+    `/api/groups/${encodeURIComponent(groupId)}/best-time${weekQuery(week)}`,
     { headers: authHeaders(initData) },
   )
+}
+
+function weekQuery(week: number): string {
+  return week > 0 ? `?week=${week}` : ''
 }
 
 function authHeaders(initData: string): Record<string, string> {
