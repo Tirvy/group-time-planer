@@ -97,8 +97,7 @@ async fn replan_preserves_overlapping_weeks_and_copies_the_latest_pattern() {
     assert_eq!(prefs.weeks[0].intervals[0].start_minute(), 18 * 60);
 
     // New weeks beyond the old range get the latest pattern as a draft.
-    for week_index in 1..=3 {
-        let week = &prefs.weeks[week_index];
+    for week in prefs.weeks.iter().skip(1) {
         assert!(
             week.setup_completed_at.is_none(),
             "copied weeks must stay pending"
